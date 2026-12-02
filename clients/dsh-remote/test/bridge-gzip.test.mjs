@@ -157,12 +157,23 @@ test("HEAD / 204 / 304 不压缩(无响应体语义)", async () => {
   }
 });
 
-test("content-type 缺失/不可压缩类型不压缩", async () => {
-  for (const contentType of ["", "application/octet-stream", "image/png"]) {
+test("明确是二进制的类型不压缩（image/png 等）；类型缺失/标错时按内容嗅探兜底", async () => {
+  // 2026-12-02 生产现场：用户 31MB 的 `/api/session/list` 回包 `ratio=-` 未压缩，
+  // bridge 侧 51/93 秒、首字节同样 51–93 秒，手机端表现为「网络延迟 2163ms·很慢」。
+  // 明文侧到底标成什么类型无从确认 ⇒ 不再赌类型：**文本内容照压，二进制不压**。
+  for (const contentType of ["", "application/octet-stream"]) {
     const r = await maybeCompressResponse({
       buf: BIG, contentType, contentEncoding: "", acceptEncoding: GZIP_ACCEPT, status: 200, method: "GET"
     });
-    assert.equal(r, null, `content-type=${JSON.stringify(contentType)}`);
+    assert.ok(r, `文本内容 + content-type=${JSON.stringify(contentType)} 应压（否则标错类型的 31MB 永远压不了）`);
+    assert.equal(gunzipSync(r.buf).toString("utf8"), BIG.toString("utf8"), "解压后必须与原文一致");
+  }
+  // 真二进制：类型明确时一律不碰（压了也不小，白烧 CPU）
+  for (const contentType of ["image/png", "video/mp4", "application/zip", "font/woff2"]) {
+    const r = await maybeCompressResponse({
+      buf: BIG, contentType, contentEncoding: "", acceptEncoding: GZIP_ACCEPT, status: 200, method: "GET"
+    });
+    assert.equal(r, null, `content-type=${JSON.stringify(contentType)} 不应压缩`);
   }
 });
 

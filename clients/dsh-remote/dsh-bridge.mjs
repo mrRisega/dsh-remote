@@ -87,7 +87,8 @@ import { execSync, spawnSync } from "node:child_process";
 import { randomBytes, generateKeyPairSync, createHash } from "node:crypto";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { gzip as gzipCb } from "node:zlib";
+import { gzip as gzipCb, createGzip } from "node:zlib";
+import { Readable } from "node:stream";
 // 移动端适配层(经隧道访问的官方 dsh web 窄屏注入;DSH_MOBILE_ADAPTER=0 可关闭,默认开启)
 import { maybeInjectMobileAdapter } from "./mobile-adapter.mjs";
 import { maybeInjectMirrorDiag } from "./mirror-diag.mjs";
@@ -1126,6 +1127,161 @@ const gzip = promisify(gzipCb);
 // 可压缩的响应类型:JS/JSON/CSS/SVG/XML/纯文本。图片/视频/字体等二进制不压(压了也小不了)。
 const COMPRESSIBLE_CT_RE = /javascript|json|css|svg|xml|text\//i;
 const MIN_COMPRESS_BYTES = 1024;
+/**
+ * **明确是二进制**的类型:无论如何都不压(压了也不会更小,白烧 CPU)。
+ * ⚠️ `application/octet-stream` **故意不在**这一类里 —— 它是最常见的"内容类型标错"。
+ * 2026-12-02 生产现场:某用户 `POST /api/session/list` 回包 **31.04MB 未压缩**
+ * (`ratio=-`)、bridge 侧耗时 51/93 秒、首字节同样 51–93 秒;期间整条桥排队 ⇒
+ * 88 字节的插件轮询也要 2–89 秒 ⇒ 手机端「网络延迟 2163ms·很慢」。
+ * 该端点的 content-type 我们至今只见过 `application/vnd.dsh.e2ee-v2`(密文,不可压),
+ * 明文侧到底是 `application/json` 还是被标成了 octet-stream 无从确认 ——
+ * 所以这里不再赌类型,改成"拿前 512 字节嗅探"。
+ */
+const KNOWN_BINARY_CT_RE = /^(image\/|video\/|audio\/|font\/)|pdf|zip|gzip|x-tar|x-rar|7z|wasm|protobuf|msgpack|openxmlformats|msword|excel|powerpoint/i;
+
+/**
+ * 前 512 字节看起来像文本/JSON 吗(压缩兜底的判据)。
+ *
+ * 判据刻意保守:出现 NUL 或除 \t\n\r 以外的控制字符就判为二进制。
+ * UTF-8 多字节(中文 JSON 的首字节 ≥0x80)不会被误杀;随机二进制在 512 字节内几乎必中控制字符。
+ */
+export function looksLikeText(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return false;
+  const n = Math.min(buf.length, 512);
+  for (let i = 0; i < n; i += 1) {
+    const b = buf[i];
+    if (b === 0 || b === 0x7f) return false;
+    if (b < 0x09) return false;
+  }
+  return true;
+}
+
+/* ---------- 大响应流式（0.8.3，2026-12-03） ----------
+ *
+ * 现场（同上看 looksLikeText 的注释）：31MB 的 `/api/session/list` 是**整包收齐才发**——
+ * 首字节 = 整包传完 = 51–93 秒，这期间隧道的数据车道被这一条占满（队头阻塞），
+ * 于是同一页面的其它请求（88 字节的插件轮询）要等 2–89 秒。
+ *
+ * 现在：先窥探前 N 字节，超过阈值就不再等整包，改成
+ *   ① 立刻回一帧 `streaming: true` 的头（中继把响应头写给手机 → 首字节秒级）；
+ *   ② 一边读上游、一边 **gzip**、一边按 64–256KB 的块 `http-chunk` 推；
+ *   ③ `http-end` 收尾（带 seq，中继的 end/块乱序守卫照旧生效）。
+ *
+ * 关键取舍（刻意不做的事）：
+ *   · **不流式 `/plugins/`、`/assets/`**：中继的插件包缓存只收"整包 + gzip + 非流式"，
+ *     流式会让它彻底失去缓存（首屏反而更慢）；
+ *   · **不流式 text/html**：HTML 要在整包上注入移动端适配层 / 诊断脚本，切块就没法注入；
+ *   · **流式时不做 gzip 之外的整形**（注入/改头），只补 content-encoding；
+ *   · 关闭开关：`DSH_BRIDGE_STREAM_MB=0` → 完全回到旧行为（一行回滚）。
+ */
+/** 中继必须声明支持追加帧（旧中继没有 http-chunk/http-end，强行流式会让手机干等 150s）。
+ *  排障/自建环境可用 `DSH_BRIDGE_STREAM_FORCE=1` 无视能力位强开。 */
+const STREAM_FORCE = ["1", "true", "on", "yes"].includes(String(process.env.DSH_BRIDGE_STREAM_FORCE || "").trim().toLowerCase());
+const STREAM_BIG_BYTES = (() => {
+  const raw = process.env.DSH_BRIDGE_STREAM_MB;
+  if (raw === undefined || raw === null || String(raw).trim() === "") return 1024 * 1024;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return 1024 * 1024;
+  return Math.round(n * 1024 * 1024);
+})();
+/** 流式时隧道排队水位：超过就先让一让，避免把几十 MB 全塞进发送队列（内存与队头都受不了）。 */
+const STREAM_QUEUE_HIGH_WATER = 4 * 1024 * 1024;
+/** 这些路径必须整包走：中继侧的插件包缓存只认整包 gzip。 */
+const STREAM_EXCLUDED_PATH_RE = /^\/(plugins|assets)\//;
+
+/** 这条响应能不能改走流式（只决定"允许不允许"，不决定"大不大"）。 */
+export function canStreamBig({ method, path, contentType, status, stream, caps }) {
+  if (STREAM_BIG_BYTES <= 0) return false;
+  if (!stream || typeof stream.send !== "function" || stream.id === undefined || stream.id === null) return false;
+  if (!STREAM_FORCE && !(caps && typeof caps.has === "function" && caps.has("http-stream"))) return false;
+  if (method === "HEAD") return false;
+  if (!(status >= 200 && status < 300)) return false;
+  if (status === 204 || status === 304) return false;
+  const ct = String(contentType || "").toLowerCase();
+  if (ct.includes("text/event-stream")) return false; // SSE 走自己的流式实现
+  if (ct.includes("text/html")) return false;         // HTML 要整包注入适配层
+  if (STREAM_EXCLUDED_PATH_RE.test(String(path || ""))) return false;
+  return true;
+}
+
+/** 先读满 threshold 字节（或读到结尾）再决定：整包 ≤ 阈值就走老的整包路径。 */
+async function peekBody(res, threshold) {
+  const reader = res.body && typeof res.body.getReader === "function" ? res.body.getReader() : null;
+  if (!reader) return { done: true, chunks: [Buffer.from(await res.arrayBuffer())], reader: null };
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return { done: true, chunks, reader };
+    if (value && value.length) {
+      chunks.push(Buffer.from(value));
+      total += value.length;
+      if (total >= threshold) return { done: false, chunks, reader };
+    }
+  }
+}
+
+/** 排队太厚就让一让（让 pump 有机会把缓冲排空，控制帧也不至于被饿死）。 */
+async function drainStreamQueue(send) {
+  if (typeof send?.stats !== "function") return;
+  for (let i = 0; i < 500; i += 1) {
+    let q = 0;
+    try { q = Number(send.stats()?.queuedBytes) || 0; } catch { return; }
+    if (q < STREAM_QUEUE_HIGH_WATER) return;
+    if (typeof send?.stats !== "function") return;
+    await new Promise((r) => setTimeout(r, 4));
+  }
+}
+
+/**
+ * 把剩下的响应体按块推给中继（可选边推边 gzip）。
+ * @returns {Promise<{streamed:true,status:number,chunks:number,bytes:number,aborted:boolean,ms:number}>}
+ */
+async function streamResponseOut({ send, id, status, headers, contentType, peek }) {
+  const t0 = Date.now();
+  const ct = String(contentType || "").toLowerCase();
+  const useGzip = COMPRESSIBLE_CT_RE.test(ct) && !ct.includes("text/event-stream");
+  const outHeaders = { ...headers };
+  if (useGzip) outHeaders["content-encoding"] = "gzip";
+  // 头帧先走：中继立刻 writeHead + flush，手机侧 TTFB 从"整包传完"变成"首块到达"。
+  send({ id, type: "http", status, headers: outHeaders, streaming: true }, { id });
+
+  let seq = 0;
+  let bytes = 0;
+  let error = null;
+  const push = async (chunk) => {
+    if (!chunk || chunk.length === 0) return;
+    bytes += chunk.length;
+    seq += 1;
+    send({ id, type: "http-chunk", seq, body: Buffer.from(chunk).toString("base64"), bodyBase64: true }, { id });
+    await drainStreamQueue(send);
+  };
+
+  try {
+    const reader = peek.reader;
+    async function* source() {
+      for (const c of peek.chunks) yield c;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        if (value && value.length) yield Buffer.from(value);
+      }
+    }
+    if (useGzip) {
+      const gz = createGzip({ level: 6 });
+      Readable.from(source()).pipe(gz);
+      for await (const out of gz) await push(out);
+    } else {
+      for await (const chunk of source()) await push(chunk);
+    }
+  } catch (e) {
+    // 头部已经发出去了，这里绝不能抛（调用方会再回一帧普通响应 → 中继响应头已定，会炸）。
+    error = String(e?.message || e);
+  }
+
+  send({ id, type: "http-end", seq, ...(error ? { error } : {}) }, { id });
+  return { streamed: true, status, chunks: seq, bytes, aborted: error !== null, ms: Date.now() - t0 };
+}
 
 /** 大小写不敏感取帧头(手机经 router 转发的头键大小写不保证)。 */
 function headerValue(headers, name) {
@@ -1157,7 +1313,12 @@ export async function maybeCompressResponse({ buf, contentType, contentEncoding,
   if (contentEncoding) return null; // 上游已编码:body 语义不明,不叠压缩
   if (!String(acceptEncoding || "").toLowerCase().includes("gzip")) return null;
   const ct = String(contentType || "");
-  if (!ct || ct.includes("text/event-stream") || !COMPRESSIBLE_CT_RE.test(ct)) return null;
+  if (ct.includes("text/event-stream")) return null; // SSE 必须逐条推,压了会攒块
+  if (!COMPRESSIBLE_CT_RE.test(ct)) {
+    // 类型不认识/缺失/标成 octet-stream:看内容再说 —— 明确是二进制的直接放弃,文本则照压。
+    if (KNOWN_BINARY_CT_RE.test(ct)) return null;
+    if (!looksLikeText(buf)) return null;
+  }
   let out;
   try {
     out = await gzip(buf); // 异步压缩,不阻塞事件循环
@@ -1478,7 +1639,23 @@ async function doHttp(method, path, reqHeaders, body, isB64, opts = {}) {
   let res = await fetch(url, { ...init, signal: abortSignal });
   timings.ttfbMs = Date.now() - tMark;
   tMark = Date.now();
-  let buf = Buffer.from(await res.arrayBuffer());
+  // 大响应流式（0.8.3）：先窥探前 N 字节；超过阈值就整条改走 http-chunk，不再等整包再发。
+  // 见 streamResponseOut 顶部注释（31MB 会话列表 = 51–93 秒首字节的直接成因）。
+  let peekedBuf = null;
+  if (opts?.stream && canStreamBig({ method, path: safe, contentType: res.headers.get("content-type"), status: res.status, stream: opts.stream, caps: routerCaps })) {
+    const peek = await peekBody(res, STREAM_BIG_BYTES);
+    if (!peek.done) {
+      const hdrs = sanitizeResponseHeaders(Object.fromEntries(res.headers.entries()));
+      const ct = res.headers.get("content-type") || "";
+      const disposition = downloadDispositionOf({ method, path: safe, status: res.status, reqHeaders, resHeaders: hdrs });
+      if (disposition) hdrs["content-disposition"] = disposition;
+      timings.readMs = Date.now() - tMark;
+      console.log(`[bridge] 大响应改流式: ${method} ${path} → ${res.status} (${(peek.chunks.reduce((n, c) => n + c.length, 0) / 1024).toFixed(0)}KB 已就绪, 阈值 ${(STREAM_BIG_BYTES / 1048576).toFixed(1)}MB)`);
+      return await streamResponseOut({ send: opts.stream.send, id: opts.stream.id, status: res.status, headers: hdrs, contentType: ct, peek });
+    }
+    peekedBuf = Buffer.concat(peek.chunks);
+  }
+  let buf = peekedBuf ?? Buffer.from(await res.arrayBuffer());
   timings.readMs = Date.now() - tMark;
   // 手机端 401「dsh web authentication required」自愈:
   //   dsh web 每次重启都会换签名密钥 → 插件代持的旧 Cookie 立即失效。撞到该 401 时
@@ -1705,7 +1882,12 @@ export async function handleHttpFrame(dchOrSend, frame) {
       console.log(`[bridge] ${method} ${path} → SSE ${s.status} (${Date.now() - t0}ms, ${s.chunks} 块 / ${(s.bytes / 1024).toFixed(1)}KB${s.aborted ? ", 手机已断开" : ""})`);
       return;
     }
-    const reply = await doHttp(method, path, headers, body, !!isB64, { signal: httpAc.signal });
+    const reply = await doHttp(method, path, headers, body, !!isB64, { signal: httpAc.signal, stream: { send, id } });
+    if (reply && reply.streamed === true) {
+      // 已在 doHttp 内部逐块推完（头帧/chunk/end 都发过了），这里只记一条日志。
+      console.log(`[bridge] ${method} ${path} → 流式 ${reply.status} (${reply.ms}ms, ${reply.chunks} 块 / ${(reply.bytes / 1024).toFixed(1)}KB${reply.aborted ? ", 上游中断" : ""})`);
+      return;
+    }
     reply.id = id;
     reply.type = "http";
     const ms = Date.now() - t0;
