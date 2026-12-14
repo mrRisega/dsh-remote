@@ -4333,6 +4333,8 @@ const SCRIPT = `(() => {
        留住引用才能在下面的「存在性看门狗」里把**同一个节点**补回去(节点不变 → 挂在它上面的
        click 处理、CSS 类、aria 属性全都原样保留,不会出现"补回来点不动"的假按钮)。 */
     let maHamburger = null, maScrim = null;
+    /* 皮肤兼容：窄屏外壳布局被第三方皮肤用更高特异性 !important 改写时,由 shellGuard 用 inline !important 写回。 */
+    let maShellGuard = null;
 
     /* 节点是否已经脱离文档。判不出来时一律当作"还在"—— 宁可不补,也绝不重复插入。 */
     const maDetached = (el) => {
@@ -4765,8 +4767,86 @@ const SCRIPT = `(() => {
           clearTimeout(scrimTimer);
           scrimTimer = setTimeout(() => { enforceScrimInvariant(); applyScrim(); }, 300);
         } catch (e2) { /* 忽略 */ }
+        try { shellGuardLocal(); } catch (eShell0) { /* 忽略 */ }
         armScrimWatchdog();
       };
+      /* ==== 皮肤 / 第三方外壳布局兼容（2026-12 生产反馈）=================================
+         故障:用户同时装着皮肤插件 @smalltailqwq/dsh-client-ui-skin-maid-atelier(+ 配套管理器)。
+         手机镜像页打开侧栏后,外壳变成纵向 flex、侧栏仍是 300px 固定层,主内容被挤成右侧一条缝,
+         点击/会话列表都不可用。根因:皮肤在 ≤700px 注入的规则
+         （html:not([data-maid-nav-mode=rail]) body[data-dsh-maid-atelier] ... 带 !important）
+         特异性高于本适配层的 div.dsh-ma-frame 规则,把 grid 三列布局整个顶掉。
+         修法:不跟皮肤拼选择器,直接在已识别的 frame / 侧栏 / 中心列上写 **inline !important**
+         （inline important 高于任何样式表 important）。只在窄屏且检测到外壳被改写（或皮肤属性
+         存在）时介入;每拍 pump 重放（官方会重写 inline gridTemplateColumns / width）。
+         还原基线:frame grid 0/1fr/0;侧栏 fixed、宽=官方 inline width（缺省 min(84vw,340px)）、
+         z 300/310;中心列 grid-column:2。宽屏或没有皮肤时退出（只删自己写过的属性,不动官方自己的）。
+         任何失败都静默放弃,不影响现有布局链路。 */
+      const MA_SHELL_IMP = (el, prop, val) => {
+        try {
+          if (!el || !el.style) return;
+          if (el.style.getPropertyValue(prop) === val && el.style.getPropertyPriority(prop) === "important") return;
+          el.style.setProperty(prop, val, "important");
+        } catch (eImp) { /* 忽略 */ }
+      };
+      let maShellForced = null;
+      const shellGuardLocal = () => {
+        try {
+          if (!NARROW()) {
+            if (maShellForced) {
+              const clean = [
+                [maShellForced[0], ["display", "grid-template-columns", "grid-template-rows", "min-width"]],
+                [maShellForced[1], ["position", "left", "top", "bottom", "margin", "width", "max-width", "overflow", "z-index", "border-right", "box-shadow"]],
+                [maShellForced[2], ["grid-column", "min-width", "width"]]
+              ];
+              for (let i = 0; i < clean.length; i++) {
+                const el = clean[i][0];
+                if (!el || !el.style) continue;
+                for (let j = 0; j < clean[i][1].length; j++) { try { el.style.removeProperty(clean[i][1][j]); } catch (eR) { /* 忽略 */ } }
+              }
+              maShellForced = null;
+            }
+            return;
+          }
+          const f = document.querySelector("div.dsh-ma-frame");
+          if (!f) return;
+          let sb = null;
+          try { sb = (sidebar && sidebar.isConnected) ? sidebar : f.querySelector(".dsh-ma-sidebar"); } catch (eSb0) { sb = f.querySelector(".dsh-ma-sidebar"); }
+          const ct = f.querySelector(".dsh-ma-center");
+          const fcs = getComputedStyle(f);
+          const skinOn = !!document.querySelector("body[data-dsh-maid-atelier]");
+          const frameHijacked = fcs.display !== "grid" || fcs.gridTemplateColumns === "none" || !/^0(px)? /.test(fcs.gridTemplateColumns);
+          let sbHijacked = false;
+          if (sb) { try { const s = getComputedStyle(sb); sbHijacked = s.zIndex !== "300" && s.zIndex !== "310"; } catch (eSb1) { /* 忽略 */ } }
+          if (!skinOn && !frameHijacked && !sbHijacked) return;
+          MA_SHELL_IMP(f, "display", "grid");
+          MA_SHELL_IMP(f, "grid-template-columns", "0 minmax(0, 1fr) 0");
+          MA_SHELL_IMP(f, "grid-template-rows", "none");
+          MA_SHELL_IMP(f, "min-width", "0");
+          if (sb) {
+            let officialW = "";
+            try { officialW = String(sb.style.width || "").trim(); } catch (eW0) { officialW = ""; }
+            MA_SHELL_IMP(sb, "position", "fixed");
+            MA_SHELL_IMP(sb, "left", "0");
+            MA_SHELL_IMP(sb, "top", "0");
+            MA_SHELL_IMP(sb, "bottom", "0");
+            MA_SHELL_IMP(sb, "margin", "0");
+            MA_SHELL_IMP(sb, "width", officialW || "min(84vw, 340px)");
+            MA_SHELL_IMP(sb, "max-width", "92vw");
+            MA_SHELL_IMP(sb, "overflow", "hidden");
+            MA_SHELL_IMP(sb, "z-index", document.documentElement.classList.contains("dsh-ma-sidebar-open") ? "310" : "300");
+            MA_SHELL_IMP(sb, "border-right", ".5px solid var(--dsw-alias-border-l3, rgba(127,127,127,.25))");
+            MA_SHELL_IMP(sb, "box-shadow", "0 10px 44px rgba(0,0,0,.26)");
+          }
+          if (ct) {
+            MA_SHELL_IMP(ct, "grid-column", "2");
+            MA_SHELL_IMP(ct, "min-width", "0");
+            MA_SHELL_IMP(ct, "width", "auto");
+          }
+          maShellForced = [f, sb, ct];
+        } catch (eGuard) { /* 皮肤兼容失败不能影响任何现有功能 */ }
+      };
+      maShellGuard = shellGuardLocal;
       /* ❌ 「打开右侧栏」的实现已整条删除（2026-09-27 根治，原因见 STYLE 段顶部的长注释）。 */
       /* ❌ 「在正文里点一下才允许详情列滑入」的 click 委托已删除（2026-09-27 根治）。
          那道启发式闸门存在的唯一理由，是我们把官方右栏改成了自绘浮层、怕它白框压屏；
@@ -4897,6 +4977,8 @@ const SCRIPT = `(() => {
       try { maInstallUploadTap(); } catch (eUploadTap) { /* 忽略 */ }
       try { if (maNetRender) maNetRender(); } catch (eNetRender) { /* 忽略 */ }
       try { ensureDrawerChrome(); } catch (eChrome2) { /* 忽略 */ }
+      /* 皮肤兼容:每拍重放 inline !important 外壳布局(官方会重写 inline gridTemplateColumns / 侧栏 width)。幂等。 */
+      try { if (maShellGuard) maShellGuard(); } catch (eShellGuard) { /* 忽略 */ }
       /* 镜像页就绪探测（mirror_load 的量测终点）：pump 本来就被 MutationObserver(子树) + 1s 兜底表
          驱动，官方 frame/输入框一挂上就会在**这一拍或下一拍**（≤1s）命中 —— 这正是契约要求的
          "终点的时刻"，而且不需要再加任何定时器或观察者。只在还没上报过时判一次（reported 挡重复）。 */
