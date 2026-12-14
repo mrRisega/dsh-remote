@@ -1238,8 +1238,25 @@ async function mintHarnessCookie(ctx, relayDir) {
       : holder && holder.connection && typeof holder.connection.authenticatedUrl === "function"
         ? holder.connection
         : null;
-    if (!svc) return false; // 老版本无浏览器鉴权 → 无需 cookie
-    const tokenUrl = svc.authenticatedUrl(`http://127.0.0.1:${port}`);
+    let tokenUrl = "";
+    if (svc) tokenUrl = svc.authenticatedUrl(`http://127.0.0.1:${port}`);
+    if (!tokenUrl) {
+      /* DSH 0.3 兼容：`connection.authenticatedUrl` 已从 Connection 服务移除（0.2.x 的旧路径），
+         浏览器鉴权归 remote-connection / host-authentication-token。宿主启动时通过
+         `webserver/entry-url` 事件发布带进程 launch token 的登录地址（host-authentication-token
+         的监听器往 entries 里追加 `{ label:'dsh web', url: <base>?token=... }`）。
+         这里主动 emit 一次同一事件（我们排在所有 base bundle 插件之后加载，监听器都已注册），
+         从 entries 里取回带 token 的地址，再 fetch 换取 `dsh-auth-*` Cookie —— 与旧路径等价。 */
+      try {
+        const entries = [];
+        ctx.emit(ctx.webServer, "webserver/entry-url", `http://127.0.0.1:${port}/`, entries);
+        const hit = Array.isArray(entries)
+          ? entries.find((e) => e && typeof e.url === "string" && /[?&]token=/.test(e.url))
+          : null;
+        if (hit) tokenUrl = hit.url;
+      } catch { /* 兼容分支失败 → 按无解处理 */ }
+    }
+    if (!tokenUrl) return false; // 老版本无浏览器鉴权 → 无需 cookie
     const res = await fetch(tokenUrl, { redirect: "manual", signal: AbortSignal.timeout(6000) });
     const cookie = setCookieOf(res).split(";")[0].trim();
     if (!cookie || !cookie.startsWith("dsh-auth-")) return false;
