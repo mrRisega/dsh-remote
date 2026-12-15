@@ -375,6 +375,28 @@ test("㉒ start()：服务端开启且已订阅时才会继续（门禁用 /api/
   // 订阅器在测试环境没有真实 WS，启动可能失败；关键断言是"门禁通过了"（reason 不再是 disabled/no_subscription）
   assert.notEqual(st.reason, "disabled");
   assert.notEqual(st.reason, "no_subscription");
-  assert.equal(fetchImpl.calls[0].url, "https://api.example.com/api/me");
+  assert.equal(fetchImpl.calls[0].url, "https://api.example.com/api/me?notify_probe=1");
+  await r.stop();
+});
+
+test("错误正文不会拼入推送标识，同一报错仍可去重", () => {
+  const make = (message) => toNotifyPayload({ kind: NODE_KINDS.SESSION_ERROR, at: 42, message }, { deviceId: "dev-x" }).event_id;
+  assert.equal(make("private_info"), make("private_info"));
+  assert.notEqual(make("private_info"), make("other"));
+  assert.doesNotMatch(make("private_info"), /private_info/);
+});
+
+test("加密审批上下文仅在本机保留 90 秒，不会提供被截断的授权理由", async () => {
+  let clock = 123400;
+  const r = createPushReporter({ deviceId: "dev-x", apiBase: "https://api.example.com",
+    tokenProvider: () => "tok", now: () => clock, fetchImpl: makeFetch([{ status:200 }, { status:200 }]) });
+  const id = "dev-x:approval:evt_approval_1";
+  r._onEvent(approvalNode());
+  assert.equal(r.context(id).requestId, "evt_approval_1");
+  assert.equal(r.context(id).detail, "npm run deploy");
+  r._onEvent(approvalNode({eventId:"too-long", reason:"x".repeat(4097)}));
+  assert.equal(r.context("dev-x:approval:too-long"), null);
+  clock += 90000;
+  assert.equal(r.context(id), null);
   await r.stop();
 });

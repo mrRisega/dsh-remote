@@ -24,6 +24,7 @@
  * 响应 200 { ok, notified, suppressed, reason? }
  */
 
+import { createHash } from "node:crypto";
 import { createEventSubscriber, NODE_KINDS, TURN_END_REASONS } from "./dsh-events.mjs";
 
 /** 上报体里 kind 的闭集（与服务端契约一致）。 */
@@ -133,7 +134,7 @@ export function toNotifyPayload(node, opts = {}) {
   if (node.kind === NODE_KINDS.SESSION_ERROR) {
     const message = truncate(String(node.message || "任务出错"), MAX_BODY_LEN);
     return {
-      event_id: makeEventId(deviceId, "error", `${sessionId}:${node.code || message}:${at}`),
+      event_id: makeEventId(deviceId, "error", createHash("sha256").update(JSON.stringify([sessionId,node.code || message,at])).digest("hex").slice(0,32)),
       device_id: deviceId,
       kind: NOTIFY_KINDS.TURN_ERROR,
       at,
@@ -227,6 +228,18 @@ export function createPushReporter(options = {}) {
 
   /** @type {{payload:object, tries:number}[]} */
   const queue = [];
+  // 原文只在本机短暂留存，APP 必须先解锁 E2EE，通知服务只拿到原有脱敏字段。
+  const contexts = new Map();
+  function rememberContext(node, payload) {
+    if (node.kind !== NODE_KINDS.APPROVAL_REQUEST || !node.sessionId || !node.toolName) return;
+    const id = payload.event_id;
+    if (contexts.has(id) || String(node.reason || "").length > 4096) return;
+    if (contexts.size >= 100) contexts.delete(contexts.keys().next().value);
+    const row = { id, sessionId: node.sessionId, title: node.toolName, requestId: node.eventId,
+      detail: String(node.reason || ""), expiresAt: now() + 90000 };
+    contexts.set(id, row);
+    setTimeout(() => { if (contexts.get(id) === row) contexts.delete(id); }, 90000).unref?.();
+  }
   const seen = new Map(); // event_id -> at（有界）
   const stats = { started: false, reason: "", enqueued: 0, sent: 0, dropped: 0, duplicates: 0, failed: 0, lastError: "" };
 
@@ -244,6 +257,15 @@ export function createPushReporter(options = {}) {
       if (!first.done) seen.delete(first.value);
     }
     return true;
+  }
+
+  function onEvent(node) {
+    try {
+      const payload = toNotifyPayload(node, { deviceId, detail, sessionTitle: options.sessionTitle, now });
+      if (payload && enqueue(payload)) rememberContext(node, payload);
+    } catch (e) {
+      log("warn", `[push] 事件归一化失败（已忽略）：${e && e.message ? e.message : e}`);
+    }
   }
 
   function enqueue(payload) {
@@ -337,7 +359,7 @@ export function createPushReporter(options = {}) {
    */
   async function probeEnabled(token) {
     try {
-      const me = await fetchWithTimeout(`${apiBase}/api/me`, {
+      const me = await fetchWithTimeout(`${apiBase}/api/me?notify_probe=1`, {
         method: "GET",
         headers: { authorization: `Bearer ${token}` }
       }, fetchImpl, REQUEST_TIMEOUT_MS);
@@ -348,6 +370,7 @@ export function createPushReporter(options = {}) {
       const enabled = !!(meBody && meBody.notify && meBody.notify.enabled === true);
       if (!enabled) return { ok: false, reason: "disabled" };
 
+      if (meBody.notify.app_subscribed === true) return { ok: true };
       const sub = await fetchWithTimeout(`${apiBase}/api/push/public-key`, {
         method: "GET",
         headers: { authorization: `Bearer ${token}` }
@@ -374,6 +397,7 @@ export function createPushReporter(options = {}) {
       const token = await Promise.resolve(tokenProvider()).catch(() => "");
       if (!token) { stats.reason = "no_token"; return stats; }
       const gate = await probeEnabled(token);
+      if (stopped) return stats;
       if (!gate.ok) { stats.reason = gate.reason || "disabled"; log("info", `[push] 未启动上报：${stats.reason}`); return stats; }
       try {
         subscriber = createEventSubscriber({
@@ -385,19 +409,7 @@ export function createPushReporter(options = {}) {
           WebSocketImpl: options.WebSocketImpl,
           fetchImpl
         });
-        subscriber.on("event", (node) => {
-          try {
-            const payload = toNotifyPayload(node, {
-              deviceId,
-              detail,
-              sessionTitle: options.sessionTitle,
-              now
-            });
-            if (payload) enqueue(payload);
-          } catch (e) {
-            log("warn", `[push] 事件归一化失败（已忽略）：${e && e.message ? e.message : e}`);
-          }
-        });
+        subscriber.on("event", onEvent);
         subscriber.on("auth-error", () => log("warn", "[push] 事件订阅鉴权失败，等 harness cookie 自愈"));
         subscriber.on("gap", () => log("warn", "[push] 事件订阅断线窗口，期间通知可能漏发"));
         subscriber.start();
@@ -413,6 +425,7 @@ export function createPushReporter(options = {}) {
     /** 停止：最多 1s 尽力 flush，然后释放订阅器。 */
     async stop() {
       stopped = true;
+      contexts.clear();
       if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
       const deadline = now() + 1_000;
       while (queue.length > 0 && now() < deadline) {
@@ -475,7 +488,13 @@ export function createPushReporter(options = {}) {
       if (!sub || typeof sub.answerApproval !== "function") {
         throw new Error("push-reporter: 事件订阅器未就绪，暂时无法回执审批");
       }
-      return sub.answerApproval(eventId, outcome);
+      const result = await sub.answerApproval(eventId, outcome);
+      for (const [id, ctx] of contexts) if (ctx.requestId === eventId) contexts.delete(id);
+      return result;
+    },
+    context(eventId) {
+      const ctx = contexts.get(eventId);
+      return ctx && ctx.expiresAt > now() ? { ...ctx } : null;
     },
 
     /** 只读状态（面板/诊断用；不包含任何事件内容）。 */
@@ -485,6 +504,7 @@ export function createPushReporter(options = {}) {
 
     /** 仅供单测：直接塞一条（绕过订阅器）。 */
     _enqueue(payload) { return enqueue(payload); },
+    _onEvent: onEvent,
     /** 仅供单测：立即跑一次发送循环。 */
     _flush: flush,
     /** 仅供单测：把映射函数暴露出去，避免测试重复实现。 */

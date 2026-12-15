@@ -77,6 +77,7 @@ test("③ happy path：拉取 → 应用 → ack，参数正确", async () => {
   assert.deepEqual(JSON.parse(fetchImpl.calls[1].init.body).ids, ["d1"]);
   assert.equal(p.status().applied, 1);
   assert.equal(p.status().acked, 1);
+  assert.deepEqual(JSON.parse(fetchImpl.calls[1].init.body).results, { d1: "applied" });
   p.stop();
 });
 
@@ -99,6 +100,7 @@ test("④ apply 抛错也必须 ack（否则每 3s 重放同一条）", async ()
   assert.equal(p.status().failed, 1);
   assert.match(fetchImpl.calls[1].url, /\/api\/notify\/ack$/);
   assert.deepEqual(JSON.parse(fetchImpl.calls[1].init.body).ids, ["d1"]);
+  assert.deepEqual(JSON.parse(fetchImpl.calls[1].init.body).results, { d1: "failed" });
   p.stop();
 });
 

@@ -116,6 +116,7 @@ export function createDecisionPoller(options = {}) {
       if (items.length === 0) { stats.lastError = ""; return; }
 
       const ackIds = [];
+      const results = Object.create(null);
       for (const item of items) {
         const id = String(item && item.id ? item.id : "");
         const eventId = String(item && item.event_id ? item.event_id : "");
@@ -128,21 +129,16 @@ export function createDecisionPoller(options = {}) {
         if (redeliverCount > 0) {
           log("warn", `[decision] 收到重投回执（第 ${redeliverCount} 次） request_id=${requestId || "-"}`);
         }
-        if (expiresAt > 0 && expiresAt < now()) {
-          // 服务端已过期却仍返回（时钟漂移）：不应用，但 ack 掉避免反复拉
-          stats.failed += 1;
-          if (id) ackIds.push(id);
-          continue;
-        }
+        // ACK 只负责停止重投；单独回报宿主是否接受决定，不能推断任务已经完成。
         if (id && appliedIds.has(id)) {
-          // 重投的同一条：之前已应用过 → 只 ack，不再 apply（幂等）
           stats.skipped += 1;
+          results[id] = appliedIds.get(id);
           ackIds.push(id);
           continue;
         }
-        if (!apply || !requestId) {
+        if (!apply || !requestId || (expiresAt > 0 && expiresAt <= now())) {
           stats.failed += 1;
-          if (id) ackIds.push(id);
+          if (id) { ackIds.push(id); results[id] = "failed"; }
           continue;
         }
         try {
@@ -154,22 +150,21 @@ export function createDecisionPoller(options = {}) {
             outcome: toDshOutcome(decision)
           });
           stats.applied += 1;
-          if (id) {
-            appliedIds.set(id, now());
-            if (appliedIds.size > 500) {
-              const first = appliedIds.keys().next();
-              if (!first.done) appliedIds.delete(first.value);
-            }
-          }
+          results[id] = "applied";
         } catch (e) {
           // 应用失败（会话已结束/事件已作废）也必须 ack，否则每 3s 重放同一条
+          results[id] = "failed";
           stats.failed += 1;
           stats.lastError = String(e && e.message ? e.message : e);
           log("warn", `[decision] 应用失败（已跳过并确认）: ${stats.lastError}`);
         }
-        if (id) ackIds.push(id);
+        if (id) {
+          appliedIds.set(id, results[id]);
+          if (appliedIds.size > 500) appliedIds.delete(appliedIds.keys().next().value);
+          ackIds.push(id);
+        }
       }
-      if (ackIds.length > 0) await ack(token, ackIds, apiBase, fetchImpl, stats, log);
+      if (ackIds.length > 0) await ack(token, ackIds, results, apiBase, fetchImpl, stats, log);
     } catch (e) {
       stats.lastError = String(e && e.message ? e.message : e);
       log("warn", `[decision] 轮询异常（已忽略）：${stats.lastError}`);
@@ -201,12 +196,12 @@ export function createDecisionPoller(options = {}) {
   };
 }
 
-async function ack(token, ids, apiBase, fetchImpl, stats, log) {
+async function ack(token, ids, results, apiBase, fetchImpl, stats, log) {
   try {
     const res = await fetchWithTimeout(`${apiBase}/api/notify/ack`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify({ ids: ids.slice(0, 50) })
+      body: JSON.stringify({ ids: ids.slice(0, 50), results })
     }, fetchImpl, REQUEST_TIMEOUT_MS);
     if (res && res.status === 200) {
       stats.acked += ids.length;

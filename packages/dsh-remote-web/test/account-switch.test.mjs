@@ -52,7 +52,13 @@ exit 0
     effect(register) { return register(); },
     logger: { info() {}, warn() {} },
   }, { relayDir: tempDir });
-  const host = http.createServer((req, res) => routes.get(new URL(req.url, "http://x").pathname)(req, res));
+  const host = http.createServer((req, res) => {
+    const pathname = new URL(req.url, "http://x").pathname;
+    const handler = routes.get(pathname);
+    // 探测宿主端口时还会请求非插件路径，和实际路由一样返回 404。
+    if (!handler) { res.writeHead(404); res.end(); return; }
+    return handler(req, res);
+  });
   await new Promise((resolve) => host.listen(0, "127.0.0.1", resolve));
 
   try {

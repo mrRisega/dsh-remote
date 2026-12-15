@@ -1853,7 +1853,18 @@ export async function handleHttpFrame(dchOrSend, frame) {
       //   （哪怕客户端给了个我们看不懂的值，也不能原样漏给 dsh web）。
       const wantBinPlain = wantsBinaryResponsePlain(req.headers);
       const upstreamHeaders = stripPlainWantHeader(req.headers);
-      const reply = await doHttp(req.method, req.path, upstreamHeaders, req.bodyB64, true, { signal: httpAc.signal });
+      let reply;
+      if (req.method === "POST" && req.path === "/api/dsh-remote/approval-context") {
+        let context = null;
+        try {
+          const { eventId } = JSON.parse(Buffer.from(req.bodyB64, "base64").toString("utf8"));
+          context = pushReporter?.context(eventId);
+        } catch { /* 统一按无上下文处理 */ }
+        reply = { status: context ? 200 : 404, headers: { "content-type": "application/json" },
+          body: Buffer.from(JSON.stringify(context || {})).toString("base64") };
+      } else {
+        reply = await doHttp(req.method, req.path, upstreamHeaders, req.bodyB64, true, { signal: httpAc.signal });
+      }
       const bodyBuffer = Buffer.from(reply.body, "base64");
       const plain = encodeHttpResponsePlain({ status: reply.status, headers: reply.headers, bodyBuffer, binary: wantBinPlain });
       // 响应压缩已发生在 doHttp(明文侧,gzip 在加密前 §4.7);信封用 http-resp kind
@@ -2855,17 +2866,20 @@ function scheduleLockedPoll() {
 }
 
 /**
- * 等待期内换一张 JWT。**刻意不复用 resolveToken()**：它在失败时会 process.exit(1)/(3)，
- * 而等待态的要求是"进程活着把轮询跑完"，不能让一次刷新失败把 bridge 打死。
+ * 锁定等待、通知上报共用的设备续签。常规 resolveToken() 失败会退出进程，
+ * 这里单次失败只影响当前请求。
  */
-async function refreshTokenForLockedPoll() {
+async function refreshDeviceToken(onDenied) {
   if (!PHONE || !PASSWORD) return "";
   try {
     const r = await fetch(API_BASE + "/api/device-login", {
       method: "POST",
+      signal: AbortSignal.timeout(6000),
+      redirect: "error",
       headers: { "content-type": "application/json", ...(process.env.DSH_BRIDGE_SECRET ? { "x-dsh-bridge-secret": process.env.DSH_BRIDGE_SECRET } : {}) },
       body: JSON.stringify({ phone: PHONE, email: PHONE, password: PASSWORD })
     });
+    if (r.status === 401 || r.status === 403) onDenied?.();
     const d = await r.json().catch(() => ({}));
     return r.status === 200 && d.token ? d.token : "";
   } catch { return ""; }
@@ -2911,7 +2925,7 @@ async function lockedPollTick() {
   }
   if (!lockedWait.active) return;
   if (status === 401) {
-    const fresh = await refreshTokenForLockedPoll();
+    const fresh = await refreshDeviceToken();
     if (fresh) {
       lockedWait.token = fresh;
       console.log("[bridge] 等待期间登录凭证已刷新，继续检查解锁状态。");
@@ -3044,6 +3058,7 @@ function connectTunnel(token) {
   //   永远拼不齐 ⇒ 中继方向的大帧（大请求体等）被静默丢弃。
   const onTunnelMessage = createTunnelFrameDispatcher((frame) => {
     if (frame?.type === "tunnel-register-ok") {
+      pushSession?.adopt(token);
       // 记下中继声明的追加帧能力(旧中继不带 caps → 空集合 → 退回整包缓冲,见 routerCaps 注释)
       routerCaps.clear();
       for (const c of Array.isArray(frame.caps) ? frame.caps : []) routerCaps.add(String(c));
@@ -3101,7 +3116,11 @@ function connectTunnel(token) {
     } else {
       console.log(`[bridge] ${Math.round(plan.delayMs / 1000)}s 后重连...`);
     }
-    setTimeout(async () => connectTunnel(code === 4003 ? await resolveToken(true) : token), plan.delayMs);
+    setTimeout(async () => {
+      // 通知轮询可能已换过同账号的设备票，避免隧道过期重连又登录一次。
+      const fresh = code === 4003 ? await pushSession?.replacementFor(token) : "";
+      connectTunnel(code === 4003 ? fresh || await resolveToken(true) : token);
+    }, plan.delayMs);
   });
   ws.on("error", (e) => console.log(`[bridge] 隧道错误: ${e.message || ""}`));
 }
@@ -3304,19 +3323,86 @@ function currentUpstreamForChannel() {
  * 本地只有 `DSH_PUSH_REPORT=0` 能强制关闭。
  */
 let pushReporter = null;
-let PUSH_TOKEN = "";
+let pushProbeTimer = null;
+let pushProbeStopped = false;
+let pushSession = null;
 
-function startPushReporter() {
+// 设备 JWT 由服务端校验。这里只读到期时间来安排续签，并拒绝串账号、跨登录态版本和回退。
+// 上报和决策轮询共用一个懒续签任务，不启计时器，也不把设备票换成手机长会话。
+export function createPushSession({ token, login, now = Date.now, fetchImpl = globalThis.fetch }) {
+  function claims(value) {
+    try {
+      const c = JSON.parse(Buffer.from(value.split(".")[1], "base64url"));
+      if (c.sub && Number.isSafeInteger(c.exp) && c.exp > 0) return c;
+    } catch { /* 静态票据和旧版本没有可用的过期信息 */ }
+    return null;
+  }
+  let current = claims(token), inFlight = null, retryAt = 0, denied = false, disabled = false;
+  const usable = () => !denied && (!current || now() < current.exp * 1000) ? token : "";
+  function adopt(value) {
+    if (denied || !current || value === token) return;
+    const next = claims(value);
+    if (!next || next.exp <= current.exp || next.exp * 1000 <= now()) return;
+    if (next.sub !== current.sub || (next.tv ?? 0) !== (current.tv ?? 0)) {
+      denied = true;
+      return;
+    }
+    token = value;
+    current = next;
+    retryAt = 0;
+  }
+  async function tokenProvider() {
+    if (denied || disabled || !login || !current || now() < retryAt) return usable();
+    const lifetimeMs = (current.exp - (current.iat || 0)) * 1000;
+    const lead = Math.min(60000, Math.max(1000, lifetimeMs / 4));
+    if (current.exp * 1000 - now() > lead) return token;
+    if (!inFlight) {
+      const before = token;
+      inFlight = Promise.resolve()
+        .then(() => login(() => { if (before === token) denied = true; }))
+        .then(adopt, () => {})
+        .finally(() => {
+          if (before === token) retryAt = now() + 60000;
+          inFlight = null;
+        });
+    }
+    await inFlight;
+    return usable();
+  }
+  return {
+    adopt, tokenProvider,
+    setDisabled(value) { disabled = value; },
+    async replacementFor(old) {
+      if (old === token && current && current.exp * 1000 <= now()) await tokenProvider();
+      else await inFlight;
+      return old !== token ? usable() : "";
+    },
+    // 明确拒绝有效票据时停止上报，不允许用保存的密码自动绕开撤销。
+    async fetchImpl(url, options) {
+      const response = await fetchImpl(url, options);
+      if ((response.status === 401 || response.status === 403) && usable() &&
+          options?.headers?.authorization === "Bearer " + token) denied = true;
+      return response;
+    }
+  };
+}
+
+function startPushReporter(token) {
   if (String(process.env.DSH_PUSH_REPORT || "") === "0") {
     console.log("[push] 上报已禁用(DSH_PUSH_REPORT=0)");
     return;
   }
   try {
     if (pushReporter) return;
+    pushSession = createPushSession({
+      token,
+      login: !TOKEN && !process.env.DSH_BRIDGE_LOCAL_KEY && PHONE && PASSWORD ? refreshDeviceToken : null
+    });
     pushReporter = createPushReporter({
       apiBase: API_BASE,
       deviceId: DEVICE_ID,
-      tokenProvider: () => PUSH_TOKEN,
+      tokenProvider: pushSession.tokenProvider,
+      fetchImpl: pushSession.fetchImpl,
       upstream: () => currentUpstreamForChannel(),
       cookie: harnessCookieOf,
       detail: String(process.env.DSH_PUSH_DETAIL || "") === "1",
@@ -3327,16 +3413,27 @@ function startPushReporter() {
         } catch { /* 忽略 */ }
       }
     });
-    // 不 await：启动探测失败绝不影响隧道
-    void pushReporter.start().then((st) => {
+    // 用户可能先启动电脑、后用手机授权。仅未启动时重试，异步串行避免并发订阅。
+    async function probe() {
+      if (pushProbeStopped) return;
       try {
+        const st = await pushReporter.start();
+        if (pushProbeStopped) return;
+        if (st?.reason === "disabled") pushSession.setDisabled(true);
+        if (st?.started || st?.reason === "no_subscription") pushSession.setDisabled(false);
         if (st && st.started) {
           ensureApprovalCoordinator();
           startDecisionPoller();
           startAgentRuntime();
+          return;
         }
-      } catch { /* 忽略 */ }
-    }).catch(() => {});
+      } catch { /* 探测异常不影响主隧道 */ }
+      if (!pushProbeStopped) {
+        pushProbeTimer = setTimeout(probe, 60000);
+        pushProbeTimer.unref?.();
+      }
+    }
+    void probe();
   } catch (e) {
     // 可选增强失败不得冒泡
     console.warn(`[push] 上报器初始化失败（已忽略）：${e && e.message ? e.message : e}`);
@@ -3452,7 +3549,8 @@ function startDecisionPoller() {
     decisionPoller = createDecisionPoller({
       apiBase: API_BASE,
       deviceId: DEVICE_ID,
-      tokenProvider: () => PUSH_TOKEN,
+      tokenProvider: pushSession.tokenProvider,
+      fetchImpl: pushSession.fetchImpl,
       apply: async (item) => {
         // 手机拍板与企微卡片走同一条路（见 applyApprovalDecision 的说明）。
         // 失败必须 throw：decision-poller 据此计入 failed 并写日志（沿用改动前的语义）。
@@ -3810,7 +3908,6 @@ async function runTunnel() {
   // (真机日志实测:同一个桥接启动里出现两条并发的 device-login)。
   // 而 /api/device-login 是按出口 IP 限流的 —— 每次启动都多花一份登录额度没有道理。
   WECHAT_TIER_TOKEN = { value: token, at: Date.now() };
-  PUSH_TOKEN = token;
   // 新进程开始:重置状态文件(上一轮的成功记录不能代表这一轮,面板据此判定 online)。
   // `pid` 一并写入 = **bridge 自证身份**:插件可以用「state.pid 活着 + heartbeat_at 新鲜」
   // 判断桥是否真的在跑,不必依赖按镜像名(node.exe)扫描 —— 桌面端宿主拉起的进程名不是 node.exe。
@@ -3827,7 +3924,7 @@ async function runTunnel() {
   // 隧道已发起（或已进入锁定等待）后再起微信:主链路优先,微信永不阻塞远程访问
   startWeChat();
   // 同理：推送上报也是可选增强，最后起、失败静默
-  startPushReporter();
+  startPushReporter(token);
   // 企业微信「智能机器人」长连接（默认关闭；没有 im-bots.json 就是 no-op）
   startImBots();
   // 多 Agent 运行时：默认关，只有 DSH_AGENT_ENABLED=1 **且** 推送通道已就绪时才起
@@ -3881,6 +3978,9 @@ async function main() {
     try { if (decisionPoller) decisionPoller.stop(); } catch { /* 已内部兜底 */ }
     // 未决审批一律拒绝（绝不留悬挂的 Promise）
     try { if (approvalCoordinator) approvalCoordinator.stop(); } catch { /* 已内部兜底 */ }
+    pushProbeStopped = true;
+    pushSession?.setDisabled(true);
+    clearTimeout(pushProbeTimer);
     try { if (pushReporter) await pushReporter.stop(); } catch { /* 已内部兜底 */ }
     // 多 Agent 运行时：关端口、删临时 settings、未决审批一律 deny（runtime 内部保证幂等）
     try { if (agentRuntime) await agentRuntime.stop(); } catch { /* 已内部兜底 */ }
