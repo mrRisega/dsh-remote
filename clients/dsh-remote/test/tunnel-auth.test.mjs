@@ -40,6 +40,8 @@ test("router 以 4003 拒绝过期 JWT 后重新登录再连接", async () => {
   const child = spawn(process.execPath, [BRIDGE], {
     env: {
       ...process.env,
+      // 此用例只验证隧道重连；禁止扫描开发机上正在运行的真实宿主。
+      DSH_BRIDGE_UPSTREAM: "http://127.0.0.1:1",
       DSH_BRIDGE_API: `http://127.0.0.1:${api.address().port}`,
       DSH_BRIDGE_TUNNEL_URL: `ws://127.0.0.1:${wss.address().port}`,
       DSH_BRIDGE_PHONE: "test-account",
@@ -58,7 +60,15 @@ test("router 以 4003 拒绝过期 JWT 后重新登录再连接", async () => {
     assert.deepEqual(registrations, ["token-1", "token-2"]);
     assert.equal(loginCount, 2);
   } finally {
-    child.kill();
+    // 等子进程完成最后一次状态写盘，再回收测试目录。
+    if (child.exitCode === null && child.signalCode === null) {
+      await new Promise(resolve => {
+        child.once("exit", resolve);
+        child.kill();
+        const timer = setTimeout(() => child.kill("SIGKILL"), 2000);
+        child.once("exit", () => clearTimeout(timer));
+      });
+    }
     wss.close();
     api.close();
     await rm(tempDir, { recursive: true, force: true });
@@ -87,6 +97,8 @@ test("router 不再响应心跳时主动断开半开隧道并重连", async () =
   const child = spawn(process.execPath, [BRIDGE], {
     env: {
       ...process.env,
+      // 此用例只验证隧道重连；禁止扫描开发机上正在运行的真实宿主。
+      DSH_BRIDGE_UPSTREAM: "http://127.0.0.1:1",
       DSH_BRIDGE_API: `http://127.0.0.1:${api.address().port}`,
       DSH_BRIDGE_TUNNEL_URL: `ws://127.0.0.1:${wss.address().port}`,
       DSH_BRIDGE_HEARTBEAT_MS: "100",

@@ -84,7 +84,7 @@ import os from "node:os";
 import path from "node:path";
 import net from "node:net";
 import { execSync, spawnSync } from "node:child_process";
-import { randomBytes, generateKeyPairSync, createHash } from "node:crypto";
+import { randomBytes, generateKeyPairSync, createHash, createECDH, createCipheriv, hkdfSync } from "node:crypto";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { gzip as gzipCb, createGzip } from "node:zlib";
@@ -1824,6 +1824,20 @@ export async function handleHttpFrame(dchOrSend, frame) {
   if (method === "POST" && path === "/_e2ee/intro") {
     return answerIntro(send, id);
   }
+  if (method === "POST" && path === "/_e2ee/pair-v1") {
+    let result = null;
+    try {
+      if (typeof body === "string" && body.length < 256) {
+        const request = JSON.parse(isB64 ? Buffer.from(body, "base64").toString("utf8") : body);
+        result = appPair?.redeem(request.id, e2ee);
+      }
+    } catch { /* 统一失败，不在日志中记录凭据或请求体 */ }
+    return send({
+      id, type: "http", status: result ? 200 : 404,
+      headers: { "content-type": "application/json", "cache-control": "no-store" },
+      body: Buffer.from(JSON.stringify(result || { ok: false })).toString("base64"), bodyBase64: true
+    });
+  }
   // B2（2026-11-08）：每个上游请求一个可取消信号。中继在手机放弃（499/切页/锁屏）时会发
   // `http-abort`；以前只有 SSE 能被取消，普通大响应会在手机走人后继续读完/gzip/灌隧道。
   const httpAc = new AbortController();
@@ -3125,6 +3139,49 @@ function connectTunnel(token) {
   ws.on("error", (e) => console.log(`[bridge] 隧道错误: ${e.message || ""}`));
 }
 
+let appPair = null;
+
+// The local plugin generates a fresh P-256 public key per QR. Both processes
+// derive the same secret, but neither writes it to disk. Restart invalidates
+// previous grants. The existing web intro protocol remains independent.
+export function createAppPair(dir, deviceId) {
+  const local = createECDH("prime256v1");
+  const pub = local.generateKeys("base64url", "compressed");
+  const file = path.join(dir, ".app-pair-v1.json");
+  return {
+    pairing: { pub, device: deviceId },
+    redeem(id, service) {
+      if (typeof id !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(id) ||
+          !service?.enabled || !Buffer.isBuffer(service.mk) || service.mk.length !== 32) return null;
+      let secret, key;
+      const used = file + "." + randomBytes(12).toString("hex");
+      try {
+        const raw = fs.readFileSync(file, "utf8");
+        const grant = JSON.parse(raw);
+        const now = Date.now();
+        if (grant.id !== id || grant.deviceId !== deviceId || !Number.isSafeInteger(grant.expires) ||
+            grant.expires <= now || grant.expires > now + 120000) return null;
+        fs.renameSync(file, used);
+        if (fs.readFileSync(used, "utf8") !== raw) return null;
+        secret = local.computeSecret(Buffer.from(grant.pub, "base64url"));
+        const info = Buffer.from(JSON.stringify(["dsh-app-pair-v1", deviceId, service.salt, service.epoch]));
+        key = Buffer.from(hkdfSync("sha256", secret, Buffer.from(id, "base64url"), info, 32));
+        const iv = randomBytes(12);
+        const cipher = createCipheriv("aes-256-gcm", key, iv);
+        cipher.setAAD(info);
+        const sealed = Buffer.concat([cipher.update(service.mk), cipher.final(), cipher.getAuthTag()]);
+        return { v: 1, iv: iv.toString("base64url"), sealed: sealed.toString("base64url") };
+      } catch {
+        return null;
+      } finally {
+        key?.fill(0);
+        secret?.fill(0);
+        try { fs.rmSync(used, { force: true }); } catch { /* 已消费 */ }
+      }
+    }
+  };
+}
+
 /**
  * E2EE 启动初始化(账号模式):拉取服务端参数 → 用本机账号密码派生 MK(仅内存)。
  * 任何一步不满足都禁用 E2EE(reason 记录),bridge 走原 v1 明文路径,不影响隧道。
@@ -3143,7 +3200,9 @@ async function initE2ee(token) {
   const st = e2ee.state();
   const stateFileDir = process.env.DSH_BRIDGE_E2EE_STATE || path.dirname(CONFIG_PATH);
   if (process.env.DSH_BRIDGE_CONFIG || process.env.DSH_BRIDGE_E2EE_STATE) {
-    writeE2eeStateFile(stateFileDir, { enabled: st.enabled, reason: st.reason, profile: st.profile, epoch: st.epoch, caps: e2ee.caps() });
+    try { appPair = st.enabled ? createAppPair(stateFileDir, DEVICE_ID) : null; } catch { appPair = null; }
+    writeE2eeStateFile(stateFileDir, { enabled: st.enabled, reason: st.reason, profile: st.profile, epoch: st.epoch,
+      caps: e2ee.caps(), pairing: appPair?.pairing });
   }
   if (st.enabled) {
     // ── E2EE 会话持久化（2026-10-23）────────────────────────────────────────────

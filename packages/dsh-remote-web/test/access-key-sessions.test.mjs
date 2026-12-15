@@ -5,6 +5,7 @@
 // 覆盖：Bearer 透传、字段扁平化、未登录 401、qr 缺失容错、上游错误透传。
 import assert from "node:assert/strict";
 import http from "node:http";
+import { createECDH } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -27,8 +28,12 @@ function startFakeRelay(opts = {}) {
     seen.push(rec);
     if (req.method === "POST" && url.pathname === "/api/device-login") return send(200, { token: "jwt-abc" });
     if (req.method === "POST" && url.pathname === "/api/auth-key") {
+      let input = "";
+      for await (const chunk of req) input += chunk;
+      rec.data = JSON.parse(input || "{}");
       if (opts.authKeyFail) return send(500, { error: { message: "server boom" } });
-      const body = { ok: true, key: "K1", url: "https://app.test/a/K1", expires_at: EXPIRES, ttl_ms: 1800000 };
+      const body = { ok: true, key: opts.key || "K1", url: "https://app.test/a/K1", expires_at: EXPIRES, ttl_ms: 1800000 };
+      if (opts.appPair && rec.data.purpose === "app_pair") body.purpose = "app_pair";
       if (!opts.noQr) body.qr_data_url = QR;
       return send(200, body);
     }
@@ -75,6 +80,36 @@ async function bootRelay(relayPort, cfgExtra = {}) {
   await new Promise((resolve) => host.listen(0, "127.0.0.1", resolve));
   return { host, base: `http://127.0.0.1:${host.address().port}`, tempDir };
 }
+
+test("APP 专用码只在电脑本机同源生成，旧桥可继续使用网页码", async () => {
+  const options = { key: "A".repeat(32), appPair: true };
+  const relay = await startFakeRelay(options);
+  const { host, base, tempDir } = await bootRelay(relay.port);
+  const request = (headers) => fetch(base + "/dsh-remote/app-pair", { method: "POST", headers });
+  try {
+    assert.equal((await request({})).status, 403);
+    assert.equal((await request({ origin: "https://other.example" })).status, 403);
+    assert.equal((await request({ origin: base })).status, 409);
+    const pairing = { device: "dev-aks", pub: createECDH("prime256v1").generateKeys("base64url", "compressed") };
+    await writeFile(path.join(tempDir, ".e2ee-state.json"), JSON.stringify({ enabled: true, pairing }));
+    const response = await request({ origin: base });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const result = await response.json();
+    assert.deepEqual(Object.keys(result).sort(), ["expires", "ok", "qr"]);
+    assert.match(result.qr, /^data:image\/svg\+xml;base64,/);
+    assert.ok(result.expires > Date.now() && result.expires <= Date.now() + 120000);
+    assert.equal(relay.seen.filter((s) => s.path === "/api/auth-key").length, 1);
+    assert.deepEqual(relay.seen.find((s) => s.path === "/api/auth-key").data, { device_id: "dev-aks", purpose: "app_pair" });
+    options.appPair = false;
+    assert.equal((await request({ origin: base })).status, 409);
+    assert.equal((await (await fetch(base + "/dsh-remote/access-key")).json()).qr_data_url, QR);
+  } finally {
+    host.close();
+    relay.srv.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
 
 test("access-key 路由：创建一次性密钥并透传字段（含 qr_data_url），Bearer 已带上", async () => {
   const relay = await startFakeRelay();

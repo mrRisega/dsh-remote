@@ -3631,6 +3631,10 @@ window.__ModuleLoader__.load({
       // 飞书 SDK 依赖（按需下载）：installed/version/phase/lastError
       var imDepsArr = useState(null); var imDeps = imDepsArr[0]; var setImDeps = imDepsArr[1];
       var imFeishuWizardArr = useState(false); var imFeishuWizard = imFeishuWizardArr[0]; var setImFeishuWizard = imFeishuWizardArr[1];
+      var appPairArr = useState(null); var appPair = appPairArr[0]; var setAppPair = appPairArr[1];
+      useEffect(function () {
+        if (iaModal !== "mobile") setAppPair(null);
+      }, [iaModal]);
 
       /** 读通道配置（GET 只回脱敏视图：botId/hasSecret/url/targetChatId + 桥写的状态）。 */
       function loadImBots() {
@@ -4005,6 +4009,24 @@ window.__ModuleLoader__.load({
         }).finally(function () { akeyInFlight.v = false; setAkeyBusy(false); });
       }
 
+      function loadAppPair() {
+        if (appPair && appPair.busy) return;
+        var pending = { busy: true, phone: phoneKey };
+        setAppPair(pending);
+        post("/dsh-remote/app-pair", {}).then(function (data) {
+          if (!data || !data.ok || !/^data:image\/svg\+xml;base64,/.test(data.qr) || !(data.expires > Date.now())) {
+            throw new Error("请更新并重启电脑端远程服务，或扫码登录网页版后手动解锁。");
+          }
+          setAppPair(function (current) {
+            return current === pending ? { qr: data.qr, expires: data.expires, phone: phoneKey } : current;
+          });
+        }).catch(function (e) {
+          setAppPair(function (current) {
+            return current === pending ? { error: e.message || "生成失败，请重试。", phone: phoneKey } : current;
+          });
+        });
+      }
+
       var copyKeyUrl = function () {
         if (!(akey && akey.url)) return;
         // 统一走 copyText：剪贴板不可用（http 非安全上下文）时退回 execCommand；都失败就给一句人话
@@ -4208,6 +4230,7 @@ window.__ModuleLoader__.load({
         }, KEY_AUTO_REFRESH_MS);
         return function () {
           clearInterval(rotateIv);
+          setAppPair(null);
           cancelAkeyRetry();
           cancelDevRetry();
         };
@@ -5568,6 +5591,8 @@ window.__ModuleLoader__.load({
         // 旧 node 半 / 首轮轮询未回来时 canScan=true，行为与改动前一致。
         var canScan = canShowAccessKey(connInfo);
         var showKey = hasKey && canScan;
+        var appMode = showKey && appPair && appPair.phone === phoneKey;
+        var appQr = appMode && appPair.expires > nowTick && appPair.qr;
         // 手机端地址（用于"不扫码也能用"的第二种入口）：node 半 /status 下发的 remoteUrl（= app_url），
         // 旧 host 没有这个字段时只用既有兜底，绝不硬编码域名。
         var appUrl = String((st && st.remoteUrl) || (pub && pub.app_url) || "");
@@ -5826,7 +5851,7 @@ window.__ModuleLoader__.load({
         return h("div", { className: "dru-card" }, [
           // 【0.7.10】激活引导置顶：二维码链路的**收尾**（见 renderActivationGuide 的长注释）。
           // 放在状态 chip 之前 = 「设备连上后第一屏看到的就是拿手机做什么」，而不是先读一堆技术状态。
-          renderActivationGuide(),
+          appMode ? null : renderActivationGuide(),
           // 【0.6.18 面板重排】状态性描述（连接状态 + E2EE）从"各自独占一行"收敛成**一行内的 chip**：
           //   · 用 flex-wrap 而不是硬挤：窄屏（手机镜像页也是同一份面板）自动换行，绝不横向溢出；
           //   · 文字标签始终在（点 + 文案），颜色只是辅助，不靠颜色单独表意；
@@ -5858,22 +5883,33 @@ window.__ModuleLoader__.load({
           // 生产里 100 人反复取 key 而 bridge 从未注册 —— 那时候面板画出来的码扫了也进不去。
           // 没连上时给「等它自动连上」的说明，而不是一个能点却没用的「生成访问链接」。
           showKey ? h("div", null, [
-            h("div", { className: "dru-url big", style: { marginTop: 8 } },
+            appMode ? h("div", { className: "dru-key-note", style: { marginTop: 8 } }, "手机 APP 免密配对")
+            : h("div", { className: "dru-url big", style: { marginTop: 8 } },
               h("span", null, akey.url),
               h("button", { type: "button", onClick: copyKeyUrl }, copiedKey ? "已复制" : "复制")
             ),
             h("div", { className: "dru-access-flex" },
               h("div", { className: "dru-access-col", style: { alignItems: "center" } },
-                akey.qr_data_url
+                appMode ? (appQr
+                  ? h("img", { className: "dru-qr-img", style: { width: 228, height: 228 }, src: appQr, alt: "手机 APP 免密配对码" })
+                  : h("div", { className: "dru-qr-ph" }, appPair.busy ? "正在生成配对码…" : appPair.error || "配对码已过期，请重新生成"))
+                : akey.qr_data_url
                   ? h("img", { className: "dru-qr-img", src: akey.qr_data_url, alt: "远程访问二维码" })
                   : h("div", { className: "dru-qr-ph" }, "二维码生成中 / 暂不可用\n链接仍可复制或直接打开"),
-                h("div", { className: "dru-cd" + (remainMs > 0 ? " dru-cd-ok" : "") },
-                  "有效至 " + fmtClock(akey.expires_at) + " · 剩余 " + fmtRemain(remainMs))
+                appMode ? (appQr ? h("div", { className: "dru-cd dru-cd-ok" },
+                  "免密配对剩余 " + fmtRemain(appPair.expires - nowTick)) : null)
+                : h("div", { className: "dru-cd" + (remainMs > 0 ? " dru-cd-ok" : "") },
+                  "有效至 " + fmtClock(akey.expires_at) + " · 剩余 " + fmtRemain(remainMs)),
+                h("button", { type: "button", className: "dru-btn dru-btn-ghost", onClick: appMode ? function () { setAppPair(null); } : loadAppPair },
+                  appMode ? "切换网页二维码" : "手机 APP 免密配对")
               ),
               h("div", { className: "dru-access-col" },
                 h("div", { className: "dru-key-note" },
-                  "扫码即进入，30 分钟有效、用一次即失效。"),
-                h("div", { className: "dru-actions", style: { marginTop: 2 } },
+                  appMode ? "用 DSH Remote APP 扫码登录并解锁。仅限本人使用，切勿截图或转发。"
+                  : akey.ttl_ms === 1800000 ? "扫码即进入，30 分钟有效、用一次即失效。" : "扫码即进入，用一次即失效。"),
+                appMode ? h("button", { type: "button", className: "dru-btn dru-btn-primary", disabled: !!appPair.busy, onClick: loadAppPair },
+                  "重新生成配对码")
+                : h("div", { className: "dru-actions", style: { marginTop: 2 } },
                   h("button", { type: "button", className: "dru-btn dru-btn-primary", disabled: akeyBusy, onClick: openKeyUrl }, "直接打开"),
                   h("button", { type: "button", className: "dru-btn dru-btn-ghost", disabled: akeyBusy, onClick: loadAccessKey }, akeyBusy ? "生成中…" : "刷新二维码/访问链接")
                 ),

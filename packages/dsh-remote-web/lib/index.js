@@ -27,6 +27,7 @@ import { randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { buildFixPrompt, REPORT_TITLE, REPORT_FORMAT, REPORT_KEYS } from "./fix-prompt.js";
+import { issuePairCode } from "./app-pair.js";
 import { prepareLiveUpdate, reconcilePluginLive, readPluginPackage as readLivePluginPackage, restoreFromBackup } from "./live-update.js";
 
 /** 本插件在 host 侧的服务依赖。 */
@@ -4048,6 +4049,36 @@ async function proxyCreateAccessKey(relayDir, res) {
     qr_data_url: d.qr_data_url ?? null,
     relayStatus: (r && r.status) || 200,
   });
+}
+
+async function createAppPairCode(relayDir, req, res) {
+  // Require an actual local same-origin browser POST. Both plaintext and
+  // E2EE bridge forwarding strip Origin, so a remote mirror cannot mint a QR.
+  const host = req.headers?.host || "";
+  const origin = req.headers?.origin || "";
+  if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket?.remoteAddress) ||
+      !LOOPBACK_HOST_RE.test(host) || !["http://" + host, "https://" + host].includes(origin) ||
+      req.headers["sec-fetch-site"] === "cross-site") {
+    return sendJson(res, 403, { error: "请在电脑本机的 DSH 设置中生成配对码" });
+  }
+  const deviceId = loadConfig(relayDir).device_id;
+  if (!deviceId || !readE2eeStateFile(relayDir).enabled) {
+    return sendJson(res, 409, { error: "请确认本机已开启端到端加密，或使用网页码登录后手动解锁" });
+  }
+  const token = await relayTokenOrReject(relayDir, res);
+  if (!token) return;
+  const result = await relayFetch(relayDir, "/api/auth-key", {
+    method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ device_id: deviceId, purpose: "app_pair" })
+  });
+  try {
+    const ticket = flattenRelayBody(result);
+    if (!result.ok || ticket.purpose !== "app_pair" || loadConfig(relayDir).device_id !== deviceId) throw new Error();
+    const code = issuePairCode(relayDir, deviceId, ticket.key, ticket.expires_at);
+    return sendJson(res, 200, { ok: true, ...code });
+  } catch {
+    return sendJson(res, 409, { error: "请更新并重启本机远程服务，或使用网页码登录后手动解锁" });
+  }
 }
 
 /**
@@ -8913,6 +8944,13 @@ function registerRoutes(ctx, relayDir, opts = {}) {
       path: "/dsh-remote/access-key",
       handler: async (_req, res) => {
         await proxyCreateAccessKey(relayDir, res);
+      },
+    },
+    {
+      method: "POST",
+      path: "/dsh-remote/app-pair",
+      handler: async (req, res) => {
+        await createAppPairCode(relayDir, req, res);
       },
     },
     // 已授权设备列表（企业端 POST /api/mobile-sessions，Bearer）

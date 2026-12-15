@@ -57,7 +57,7 @@ function loadPlugin(opts = {}) {
     createElement(type, props, ...children) { return { type, props: props || {}, children }; },
     useState(initial) {
       const index = hook++;
-      if (!(index in states)) states[index] = initial;
+      if (!(index in states)) states[index] = typeof initial === "function" ? initial() : initial;
       return [states[index], (value) => { states[index] = typeof value === "function" ? value(states[index]) : value; }];
     },
     useEffect() {},
@@ -114,6 +114,9 @@ function loadPlugin(opts = {}) {
       }
       if (path === "/dsh-remote/access-key") {
         return response(200, { ok: true, url: KEY_URL, key: "K1", expires_at: NOW + 30 * 60 * 1000, ttl_ms: 1800000, qr_data_url: "data:image/png;base64,AAAA" });
+      }
+      if (path === "/dsh-remote/app-pair") {
+        return response(200, { ok: true, expires: NOW + 120000, qr: "data:image/svg+xml;base64,BBBB" });
       }
       if (path === "/dsh-remote/mobile-sessions") {
         sessionsCalls++;
@@ -202,6 +205,16 @@ test("📱 远程访问卡：bridge 在线 → 绿点文案；登录态点「生
   // 到期倒计时/有效至文案
   assert.ok(textHas(tree, "有效至") && textHas(tree, "剩余"), "应显示「有效至 HH:MM:SS / 剩余 xx:xx」倒计时");
   assert.ok(textHas(tree, "用一次即失效"), "应说明一次性/30 分钟语义（精简一句）");
+  assert.equal(plugin.requests.filter((r) => r.path === "/dsh-remote/app-pair").length, 0);
+  find(tree, (n) => n.children?.includes("手机 APP 免密配对")).props.onClick();
+  await flush();
+  await flush();
+  tree = plugin.render();
+  assert.ok(plugin.requests.some((r) => r.path === "/dsh-remote/app-pair" && r.method === "POST"));
+  assert.ok(find(tree, (n) => n.props?.alt === "手机 APP 免密配对码"));
+  assert.ok(textHas(tree, "切勿截图"));
+  find(tree, (n) => n.children?.includes("切换网页二维码")).props.onClick();
+  assert.ok(find(plugin.render(), (n) => n.props?.alt === "远程访问二维码"));
 });
 
 test("已授权设备：展开列表（label/os/browser/时间）→ 取消配对二次确认 → 成功提示并刷新", async () => {

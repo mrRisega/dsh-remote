@@ -44,6 +44,7 @@ import {
 } from "../e2ee-client.mjs";
 import { loadNativeWcCore, loadNativeHandoverCore } from "./lib-native-e2ee.mjs";
 import { loadShimCore } from "./lib-e2ee-shim.mjs";
+import { issuePairCode } from "../../../packages/dsh-remote-web/lib/app-pair.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(HERE, "..", "..", "..");
@@ -208,6 +209,22 @@ const readState = (k) => {
   try { return JSON.parse(readFileSync(path.join(stateDirs[k], ".e2ee-state.json"), "utf8")); } catch { return null; }
 };
 const devicesOf = async () => (await (await fetch(`${routerBase}/_devices`, { headers: { cookie: COOKIE } })).json()).devices || [];
+
+test("APP 专用码通过登录态隧道一次性领取密文，旧桥与未登录请求均不可领取", async () => {
+  await waitFor("A 已发布配对公钥", () => readState("a")?.pairing?.device === DEV_ON);
+  assert.equal(readState("b")?.pairing, undefined);
+  issuePairCode(stateDirs.a, DEV_ON, "A".repeat(32), Date.now() + 120000);
+  const { id } = JSON.parse(readFileSync(path.join(stateDirs.a, ".app-pair-v1.json"), "utf8"));
+  const redeem = (dev = DEV_ON, cookie = COOKIE) => fetch(`${routerBase}/remote/${dev}/_e2ee/pair-v1`, {
+    method: "POST", headers: { cookie, "content-type": "application/json" }, body: JSON.stringify({ id })
+  });
+  assert.equal((await redeem(DEV_ON, "")).status, 401);
+  assert.equal((await redeem(DEV_OFF)).status, 404);
+  const response = await redeem();
+  assert.equal(response.status, 200);
+  assert.deepEqual(Object.keys(await response.json()).sort(), ["iv", "sealed", "v"]);
+  assert.equal((await redeem()).status, 404);
+});
 
 /** 手机侧:拉参数(与 bridge 相同服务端)→ 派生 MK → 建手机端会话对象。 */
 async function phonePrepare() {
