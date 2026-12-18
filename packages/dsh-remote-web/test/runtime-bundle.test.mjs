@@ -121,6 +121,9 @@ test("打包脚本：产物完整（入口 + 点名文件 + ws）、不含 test/
       "dsh-setup.mjs",
       "clients/dsh-remote/dsh-bridge.mjs",
       "clients/dsh-remote/src/lifecycle.mjs",
+      "clients/dsh-remote/src/mesh.mjs",
+      "clients/dsh-remote/src/mesh-lan.mjs",
+      "clients/dsh-remote/src/file-attachment.mjs",
       "node_modules/ws/package.json",
     ]) {
       assert.ok(existsSync(path.join(out, rel)), `产物缺 ${rel} —— 半装运行环境就是用户卡死的直接原因`);
@@ -197,5 +200,40 @@ test("自带运行环境本身不完整 → 老实回落到 npx（绝不假装�
   } finally {
     host.close(); routes.dispose(); await env.restore();
     rmSync(broken, { recursive: true, force: true });
+  }
+});
+
+
+test("安装较新的市场包时同步完整运行环境，保留账号和额外文件，较新版本不降级", async () => {
+  const env = await makeEnv();
+  const stage = path.join(env.root,"source");
+  const marker = path.join(env.relayDir,".dsh-setup-version");
+  const setup = path.join(env.relayDir,"dsh-setup.mjs");
+  const extra = path.join(env.relayDir,"clients","user-data");
+  const cfg = path.join(env.relayDir,".dsh-config.json");
+  let routes;
+  try {
+    assert.equal(spawnSync(process.execPath,[BUNDLER,"--out",stage]).status,0);
+    process.env.DSH_RELAY_BUNDLED_RUNTIME = stage;
+    await mkdir(path.dirname(extra),{recursive:true});
+    await writeFile(extra,"keep");
+    await writeFile(setup,"// older version");
+    await writeFile(marker,"0.9.2-beta.1");
+    await writeFile(cfg,"{}");
+    routes = boot(env.relayDir);
+    for (const file of ["mesh.mjs","mesh-lan.mjs","file-attachment.mjs"]) {
+      assert.ok(existsSync(path.join(env.relayDir,"clients","dsh-remote","src",file)));
+    }
+    assert.equal((await readOrEmpty(marker)).trim(),JSON.parse(readFileSync(PKG_JSON,"utf8")).version);
+    assert.equal(await readOrEmpty(extra),"keep");
+    assert.equal(await readOrEmpty(cfg),"{}");
+    assert.equal((await readOrEmpty(env.npxLog)).trim(),"");
+    routes.dispose();
+    await writeFile(marker,"99.0.0");
+    routes = boot(env.relayDir);
+    assert.equal(await readOrEmpty(marker),"99.0.0");
+  } finally {
+    routes?.dispose();
+    await env.restore();
   }
 });

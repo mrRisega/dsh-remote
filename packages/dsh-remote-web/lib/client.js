@@ -6259,6 +6259,10 @@ window.__ModuleLoader__.load({
             h("div", { className: "dru-bridge-cell dru-meta" }, autostartText),
             h("div", { className: "dru-bridge-cell dru-meta" }, deviceText)
           ),
+          connInfo && connInfo.runtimeRestartPending
+            ? h("div", { className: "dru-msg dru-msg-warn", role: "status" },
+                "后台服务已更新。当前连接会继续运行，任务结束后请停止再启动后台服务，新线路和附件查看功能即可生效。")
+            : null,
           connInfo && connPhase && connPhase !== "no_account"
             ? h("div", { className: "dru-hint", style: { marginTop: 8 } },
                 "连接进度：" + (connInfo.locked ? "本机已被锁定（额度已满，升级或解绑后自动恢复）" : connText))

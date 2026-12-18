@@ -35,6 +35,9 @@ const REQUIRED = [
   "dsh-setup.mjs",
   "clients/dsh-remote/dsh-bridge.mjs",
   "clients/dsh-remote/src/lifecycle.mjs",
+  "clients/dsh-remote/src/mesh.mjs",
+  "clients/dsh-remote/src/mesh-lan.mjs",
+  "clients/dsh-remote/src/file-attachment.mjs",
   "node_modules/ws/package.json",
 ];
 /** 拷贝 clients 时排除的东西：测试、依赖目录、系统垃圾、备份文件。 */

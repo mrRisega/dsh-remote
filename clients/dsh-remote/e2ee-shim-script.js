@@ -617,6 +617,183 @@
   function seAbortSignalError() {
     try { return new DOMException("The operation was aborted.", "AbortError"); } catch (e) { var err = new Error("The operation was aborted."); err.name = "AbortError"; return err; }
   }
+  // Only an unlocked mirror on a first-party origin can request a second route.
+  // Grants live in this closure, never in URLs, storage, UI state or logs.
+  var seMesh = new WeakMap();
+  function seInstallMesh(ctx, fetchImpl, readToken) {
+    if (!fetchImpl || !/^https:\/\/(?:dsh\.ruichengai\.com|n\.risegao\.cn):13443$/.test(ctx.origin) ||
+        !/^[a-zA-Z0-9][a-zA-Z0-9-]{1,63}$/.test(ctx.deviceId) ||
+        typeof AbortController !== "function" || typeof EventTarget !== "function") return;
+    seMesh.set(ctx, { fetch: fetchImpl, readToken: readToken || function () { return localStorage.getItem("dsh_token"); }, next: 0 });
+    if (ctx.sess) seRoute(ctx);
+  }
+  function seRoute(ctx) {
+    var state = seMesh.get(ctx);
+    if (!state) return null;
+    if (state.pending) return state.pending;
+    if (state.next > Date.now()) return state.route || null;
+    state.route = null;
+    state.next = Date.now() + 30000;
+    var token;
+    try { token = state.readToken(); } catch (e) { return null; }
+    if (!token) return null;
+    var abort = new AbortController();
+    var timeout = setTimeout(function () { abort.abort(); }, 800);
+    state.pending = Promise.resolve().then(function () {
+      return state.fetch(ctx.origin + "/relay-api/api/mesh/route", {
+        method: "POST", credentials: "omit", redirect: "error", cache: "no-store",
+        headers: { "content-type": "application/json", authorization: "Bearer " + token }, body: JSON.stringify({ device_id: ctx.deviceId }),
+        signal: abort.signal
+      });
+    }).then(function (res) {
+      return res.ok ? res.json() : null;
+    }).then(function (data) {
+      var edge = data && data.cloud;
+      if (!edge || !data.ok || edge.token === token || typeof edge.token !== "string" || !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(edge.token) ||
+          !Number.isSafeInteger(edge.expires_at) || edge.expires_at < Date.now() + 10000) return null;
+      state.next = Math.min(Date.now() + 90000, edge.expires_at - 10000);
+      state.route = { token: edge.token, cloudFirst: data.preferred === "aliyun" };
+      return state.route;
+    }).catch(function () { return null; }).finally(function () {
+      clearTimeout(timeout);
+      state.pending = null;
+    });
+    return state.pending;
+  }
+  function seRouteFailed(ctx, cloud) {
+    var state = seMesh.get(ctx);
+    if (!state) return;
+    if (cloud) {
+      state.route = null;
+      state.next = Date.now() + 30000;
+    } else if (state.route) state.route.cloudFirst = true;
+  }
+  function seMeshRead(ctx, req, fullPath, upstream, body) {
+    if (!seMesh.has(ctx)) return null;
+    var id = seDeviceIdOfPath(fullPath);
+    if (id && id !== ctx.deviceId) return null;
+    var selected = new URL(req.url).searchParams.get("device");
+    if (selected && selected !== ctx.deviceId) return null;
+    // Both the RPC endpoint and method must describe the same read. In
+    // particular prompt, approvals, uploads and commands never get replayed.
+    if (req.method === "GET" && /^\/api\/file\?path=[^&#\s]+$/.test(upstream)) return "/api/file";
+    if (req.method !== "POST" || !/^\/api\/(?:session\/(?:list|page|attachment|state|projections)|directoryPicker\/list|workspaceFiles\/(?:list|search)|models\/catalog|permissionPresets\/catalog|commands\/list)$/.test(upstream)) return null;
+    try {
+      if (!body || body.length > 262144) return null;
+      var rpc = JSON.parse(seUtf8Decode(body));
+      if (rpc.type === "client-request" && rpc.method === upstream.slice(5)) return upstream;
+    } catch (e) { /* not a recognized read */ }
+    return null;
+  }
+  // On the first leg only, cap the time to obtain a response. A failover
+  // re-seals the read using a new nonce. Browser cancellation never retries.
+  async function seMeshHttp(fetchImpl, ctx, req, route, path, cloud, env, first) {
+    var origin = cloud ? "https://www.ruichengai.com/_dsh" : ctx.origin;
+    var headers = seEnvelopeHeaders(ctx.sess.sessId);
+    if (cloud) headers["x-dsh-route"] = route.token;
+    var abort = new AbortController(), timer;
+    var cancel = function () { abort.abort(); };
+    if (req.signal.aborted) throw seAbortSignalError();
+    req.signal.addEventListener("abort", cancel, { once: true });
+    try {
+      timer = setTimeout(cancel, first ? 10000 : 90000);
+      var res = await fetchImpl(origin + "/remote/" + ctx.deviceId + path, {
+        method: "POST", mode: cloud ? "cors" : "same-origin", redirect: "error",
+        credentials: cloud ? "omit" : req.credentials, referrerPolicy: "no-referrer",
+        headers: headers, body: JSON.stringify(env), signal: abort.signal
+      });
+      if (!seIsEnvelopeResponse(res)) {
+        if (cloud || first && res.status >= 500) throw seErr("route", "encrypted route unavailable");
+        return { response: res };
+      }
+      return { response: res, envelope: await res.json() };
+    } finally {
+      clearTimeout(timer);
+      req.signal.removeEventListener("abort", cancel);
+    }
+  }
+  // Proxy only the encrypted mux handshake. Once open, never resend a WS
+  // frame. The host reconnects after a broken stream using a fresh WS label.
+  // Event targets and .protocol must not expose the route subprotocol.
+  function seMeshSocket(NativeWS, primary, ctx, wsLabel, routePromise) {
+    var proxy = new EventTarget();
+    var connection, closed = false, opened = false, timer;
+    function emit(type, source) {
+      var ev = new Event(type);
+      if (type === "message") ev.data = source.data;
+      if (type === "close") {
+        ev.code = source && source.code || 1006;
+        ev.wasClean = !!(source && source.wasClean);
+        ev.reason = "";
+      }
+      if (proxy["on" + type]) proxy["on" + type](ev);
+      if (type !== "message") proxy.dispatchEvent(ev);
+    }
+    proxy.close = function (code, reason) {
+      if (closed) return;
+      closed = true;
+      clearTimeout(timer);
+      if (connection) connection.close(code, reason);
+      else emit("close");
+    };
+    proxy.send = function (data) { connection.send(data); };
+    Object.defineProperty(proxy, "bufferedAmount", { get: function () {
+      return connection ? connection.bufferedAmount : 0;
+    }});
+    function start(route, cloud, first) {
+      var sock;
+      if (closed) return;
+      function fail() {
+        if (closed || connection !== sock || opened) return;
+        clearTimeout(timer);
+        connection = null;
+        if (sock) { try { sock.close(); } catch (e) { /* already closed */ } }
+        seRouteFailed(ctx, cloud);
+        if (first && route) return start(route, !cloud, false);
+        closed = true;
+        emit("error");
+        emit("close");
+      }
+      try {
+        var endpoint = "wss://www.ruichengai.com/_dsh/remote/" + ctx.deviceId +
+          wsLabel + "&e2ee=" + ctx.sess.sessId;
+        sock = cloud ? new NativeWS(endpoint, "dsh." + route.token) : new NativeWS(primary);
+      } catch (e) {
+        connection = sock;
+        return fail();
+      }
+      connection = sock;
+      if (first && route) timer = setTimeout(fail, 4500);
+      sock.onopen = function () {
+        if (connection !== sock || closed) return;
+        clearTimeout(timer);
+        opened = true;
+        emit("open");
+      };
+      sock.onmessage = function (ev) {
+        if (connection === sock && opened && !closed) emit("message", ev);
+      };
+      sock.onerror = function () {
+        if (connection !== sock || closed) return;
+        if (!opened) return fail();
+        seRouteFailed(ctx, cloud);
+        emit("error");
+      };
+      sock.onclose = function (ev) {
+        if (connection !== sock) return;
+        if (!opened && !closed) return fail();
+        if (!closed && ev.code !== 1000) seRouteFailed(ctx, cloud);
+        closed = true;
+        clearTimeout(timer);
+        emit("close", ev);
+      };
+    }
+    Promise.resolve(routePromise).then(function (route) {
+      start(route, !!(route && route.cloudFirst), true);
+    });
+    return proxy;
+  }
+
   /**
    * fetch 包装核心:命中策略 → 密封→发→响应信封解密→重建 Response;
    * 未命中/跨源/无法读取 body/明文响应 → 原样透传(零行为)。
@@ -646,12 +823,15 @@
     }
     var upstream = seUpstreamPathOf(fullPath);
     var plain = seEncodeHttpReqPlain({ method: req.method, path: upstream, headers: seHeadersForEnvelope(req.headers), bodyBytes: bodyBytes });
-    var attempts = seRetryableReadPath(fullPath) ? 2 : 1;
+    var routePath = seMeshRead(ctx, req, fullPath, upstream, bodyBytes);
+    var route = routePath ? await seRoute(ctx) : null;
+    var cloudFirst = route && route.cloudFirst;
+    var attempts = route || seRetryableReadPath(fullPath) ? 2 : 1;
     var lastErr = null;
     for (var attempt = 0; attempt < attempts; attempt++) {
       if (attempt > 0) {
         if (req.signal && req.signal.aborted) throw seAbortSignalError();
-        await seDelay(SE_RETRY_DELAY_MS);
+        if (!route) await seDelay(SE_RETRY_DELAY_MS);
         if (req.signal && req.signal.aborted) throw seAbortSignalError();
       }
       var n = seRandomBytes(SE_NONCE_BYTES);
@@ -660,9 +840,13 @@
       var outerHeaders = seEnvelopeHeaders(ctx.sess.sessId);
       var cookieH = seHeaderValueOf(req.headers, "cookie");
       if (cookieH && req.credentials !== "omit") outerHeaders.cookie = cookieH; // node 测试显式 cookie;浏览器同源自动带
-      var res;
+      var res, routed = null;
+      var cloud = route && (attempt === 0 ? cloudFirst : !cloudFirst);
       try {
-        res = await origFetch(urlObj.href, {
+        if (route) {
+          routed = await seMeshHttp(origFetch, ctx, req, route, routePath, cloud, env, attempt === 0);
+          res = routed.response;
+        } else res = await origFetch(urlObj.href, {
           method: "POST",
           headers: outerHeaders,
           body: JSON.stringify(env),
@@ -671,6 +855,7 @@
         });
       } catch (e) {
         lastErr = e;
+        if (route && !req.signal.aborted) seRouteFailed(ctx, cloud);
         if (attempt + 1 < attempts) continue; // 网络层失败 → 白名单读路径再来一次
         throw e; // 与改动前一致:不吞 fetch 异常(调用方按网络错误处理)
       }
@@ -679,7 +864,7 @@
          注意:这里已经有完整响应体,4xx/5xx 也**不重试**。 */
       if (!seIsEnvelopeResponse(res)) { seNoteE2eeError(res, ctx); return res; }
       var envResp = null;
-      try { envResp = await res.json(); } catch (e) {
+      try { envResp = routed ? routed.envelope : await res.json(); } catch (e) {
         // 信封响应体为空/被截断(网络层) → 白名单读路径再来一次
         if (attempt + 1 < attempts) continue;
         seNotifyFail("响应信封非法");
@@ -716,7 +901,11 @@
     var self = this;
     this.url = url;
     this._meta = meta;
-    this._inner = new NativeWS(url, protocols);
+    var route = !protocols && meta.ctx && seMesh.has(meta.ctx) &&
+      /^\/api\/remote\.mux\?w=[a-fA-F0-9]{16}$/.test(meta.wsLabel) &&
+      new URL(url).pathname === "/remote/" + meta.ctx.deviceId + "/api/remote.mux" && seRoute(meta.ctx);
+    this._inner = route ? seMeshSocket(NativeWS, url, meta.ctx, meta.wsLabel, route) : new NativeWS(url, protocols);
+    this._sealedOnly = !!route;
     this._state = 0; // CONNECTING
     this._p2b = 0;
     this._b2pLast = -1;
@@ -754,7 +943,10 @@
     var raw = typeof ev.data === "string" ? ev.data : String(ev.data || "");
     var env = null;
     try { env = JSON.parse(raw); } catch (e) { env = null; }
-    if (!env || typeof env !== "object" || env.k !== "w") { this._deliver(raw, false); return; } // 明文帧透传(不应出现)
+    if (!env || typeof env !== "object" || env.k !== "w") {
+      if (this._sealedOnly) throw seErr("bad_envelope", "missing encrypted frame");
+      this._deliver(raw, false); return;
+    }
     if (!Number.isInteger(env.c) || env.c <= this._b2pLast) throw seErr("replay", "b2p 计数重放/乱序 " + env.c);
     var opened = await this._meta.sess.open({ kind: "w", dir: SE_DIR_B2P, env: env, counter: env.c, wsLabel: this._meta.wsLabel });
     this._b2pLast = env.c;
@@ -1063,6 +1255,7 @@
     try {
       if (window.fetch) {
         var origFetch = window.fetch.bind(window);
+        seInstallMesh(ctx, origFetch);
         window.fetch = function (input, init) { return seFetchWrapper(origFetch, ctx, input, init); };
       }
     } catch (e) { /* ignore */ }

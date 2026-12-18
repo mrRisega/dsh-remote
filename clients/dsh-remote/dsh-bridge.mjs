@@ -84,7 +84,10 @@ import os from "node:os";
 import path from "node:path";
 import net from "node:net";
 import { execSync, spawnSync } from "node:child_process";
-import { randomBytes, generateKeyPairSync, createHash, createECDH, createCipheriv, hkdfSync } from "node:crypto";
+import { meshSupported, startMesh } from "./src/mesh.mjs";
+import { allowedInner, sealedFrame } from "./src/mesh-lan.mjs";
+import { readFileAttachment } from "./src/file-attachment.mjs";
+import { randomUUID, randomBytes, generateKeyPairSync, createHash, createECDH, createCipheriv, hkdfSync } from "node:crypto";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { gzip as gzipCb, createGzip } from "node:zlib";
@@ -1079,6 +1082,54 @@ export function buildWsHeaders(headers) {
 // 帧分发
 // ============================================================
 
+// A relay's frame IDs are local to its connection. Keep the verified E2EE
+// session pool shared, but never let another connection send data to, cancel,
+// or close an unrelated stream that happens to have the same wire ID.
+let nextScope = 0;
+export function createFrameScope(sealed = true) {
+  const prefix = ++nextScope + ":";
+  let closed = false;
+  async function dispatch(send, frame) {
+    const wireId = frame?.id;
+    if (closed || !(typeof wireId === "string" || Number.isSafeInteger(wireId))) return;
+    const id = prefix + JSON.stringify(wireId);
+    if (sealed && (!sealedFrame(frame) ||
+        (frame.type === "ws-open" && frame.path !== "/_e2ee/ctrl" && !parseWsE2eeParams(frame.path)))) {
+      if (frame.type === "http") send({ id:wireId, type:"http", status:403, headers:{}, body:"" });
+      if (frame.type === "ws-open") sendWsOpenReject(send, wireId, 1008, "encrypted connections only");
+      return;
+    }
+    const reply = (r, meta) => !closed && send({ ...r, id:wireId }, meta);
+    Object.assign(reply, { stats:send.stats, drop:send.drop, sealed });
+    const routed = { ...frame, id };
+    if (sealed && frame.type === "ws-open") routed.headers = {};
+    if (sealed && frame.type === "http") {
+      // Normalize headers here as well as at the gate. Case variants and
+      // duplicated keys from a relay must never trigger legacy plaintext.
+      routed.headers = {
+        "content-type": ENVELOPE_CONTENT_TYPE,
+        "x-dsh-e2ee": frame.headers["x-dsh-e2ee"],
+      };
+    }
+    return handleFrame(reply, routed);
+  }
+  dispatch.close = () => {
+    if (closed) return;
+    closed = true;
+    for (const map of [wsSessions, ctrlConns, streamAborts, httpAborts]) {
+      for (const [id, value] of map) {
+        if (!String(id).startsWith(prefix)) continue;
+        map.delete(id);
+        if (map === wsSessions) {
+          value.cancelled = true;
+          value.ws?.terminate();
+        } else if (map !== ctrlConns) value.abort();
+      }
+    }
+  };
+  return dispatch;
+}
+
 /** 处理一帧。type 缺省 → 旧协议(向后兼容)。 */
 export async function handleFrame(dchOrSend, frame) {
   if (!frame || typeof frame !== "object") return;
@@ -1811,6 +1862,36 @@ function armMirrorLoadWatch(path) {
   timer.unref?.();
 }
 
+// The attachment ID is content-addressed and must also be authorized by
+// this session's message history from the local signed-in DSH instance.
+async function attachmentResponse(bodyB64, signal) {
+  const rpc = async (method, args) => {
+    if (!["session/page", "session/events"].includes(method)) throw new Error("unsupported method");
+    const rpcId = randomUUID();
+    const cookie = harnessCookieOf();
+    const res = await fetch(UPSTREAM + "/api/" + method, {
+      method:"POST", redirect:"error",
+      signal: typeof AbortSignal.any === "function" ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : signal,
+      headers:{ "content-type":"application/json", ...(cookie ? { cookie } : {}) },
+      body:JSON.stringify({ type:"client-request", rpcId, method, payload:{ args } }),
+    });
+    if (!res.ok) throw Object.assign(new Error("history unavailable"), { status:res.status });
+    const data = await res.json();
+    if (data?.rpcId !== rpcId || data?.result?.ok !== true) {
+      throw Object.assign(new Error("history unavailable"), { code:data?.result?.error?.code });
+    }
+    return data.result.value;
+  };
+  let request;
+  try {
+    if (typeof bodyB64 === "string" && bodyB64.length < 4096) {
+      request = JSON.parse(Buffer.from(bodyB64, "base64").toString("utf8"));
+    }
+  } catch { /* malformed request, rejected by readFileAttachment */ }
+  const { status, body } = await readFileAttachment(request, { rpc });
+  return { status, headers:{ "content-type":"application/octet-stream" }, body:body.toString("base64") };
+}
+
 export async function handleHttpFrame(dchOrSend, frame) {
   const send = toSender(dchOrSend);
   const { id, method = "GET", path = "/", headers = {}, body, bodyBase64: isB64 } = frame;
@@ -1847,6 +1928,7 @@ export async function handleHttpFrame(dchOrSend, frame) {
   if (hasEnvelopeMarker(headers)) {
     if (!e2ee.enabled) {
       console.error(`[bridge] e2ee http ${method} ${path}: bridge 未启用 E2EE,拒绝解封(不静默降级)`);
+      httpAborts.delete(id);
       return sendE2eeHttpError(send, id, new E2eeError("e2ee_disabled", "bridge 端未启用端到端加密(请检查账号密码/服务端开关)"));
     }
     try {
@@ -1861,6 +1943,10 @@ export async function handleHttpFrame(dchOrSend, frame) {
       const session = e2ee.guardHttpRequest(String(env?.s || ""), env);
       const opened = session.open({ kind: "http", dir: "p2b", env, counter: env?.c ?? 0 });
       const req = decodeHttpRequestPlain(opened.data);
+      if (send.sealed && (!allowedInner(path, req) ||
+          headers["x-dsh-e2ee"] !== `v=2;s=${env.s};k=http`)) {
+        throw new E2eeError("bad_envelope", "密封请求与路由不一致");
+      }
       // 客户端是否声明"响应用二进制明文框架"（省掉正文那一层 base64，见 e2ee-client.mjs 长注释）。
       // 老客户端（native.html 的 WC-CORE / 企业版内置那份）不声明 → 照旧走 JSON，零影响。
       // ★ 这个头**无条件**摘掉再转发：它是端到端内部协商头，不是业务头，不该出现在上游请求里
@@ -1868,7 +1954,9 @@ export async function handleHttpFrame(dchOrSend, frame) {
       const wantBinPlain = wantsBinaryResponsePlain(req.headers);
       const upstreamHeaders = stripPlainWantHeader(req.headers);
       let reply;
-      if (req.method === "POST" && req.path === "/api/dsh-remote/approval-context") {
+      if (req.method === "POST" && req.path === "/api/dsh-remote/file-attachment") {
+        reply = await attachmentResponse(req.bodyB64, httpAc.signal);
+      } else if (req.method === "POST" && req.path === "/api/dsh-remote/approval-context") {
         let context = null;
         try {
           const { eventId } = JSON.parse(Buffer.from(req.bodyB64, "base64").toString("utf8"));
@@ -1885,7 +1973,7 @@ export async function handleHttpFrame(dchOrSend, frame) {
       const respEnv = session.seal({ kind: "http-resp", dir: "b2p", counter: env?.c ?? 0, data: plain, reqNonceB64: String(env?.n || "") });
       // ★ 0.6.15：**不再**把整个信封 JSON 再 base64 一次（第三层）。理由见 e2eeHttpResponseFrame。
       send(e2eeHttpResponseFrame(id, env.s, respEnv));
-      console.log(`[bridge] e2ee http ${req.method} ${req.path} → ${reply.status} (${Date.now() - t0}ms, 信封 ${(reply.body.length * 3 / 4 / 1024).toFixed(0)}KB)`);
+      console.log(`[bridge] e2ee http ${req.method} ${req.path.split("?")[0]} → ${reply.status} (${Date.now() - t0}ms, 信封 ${(reply.body.length * 3 / 4 / 1024).toFixed(0)}KB)`);
       return;
     } catch (e) {
       if (httpAc.signal.aborted) {
@@ -2451,7 +2539,7 @@ async function resolveToken(refresh = false) {
       const r = await fetch(API_BASE + "/api/device-login", {
         method: "POST",
         headers: { "content-type": "application/json", ...(process.env.DSH_BRIDGE_SECRET ? { "x-dsh-bridge-secret": process.env.DSH_BRIDGE_SECRET } : {}) },
-        body: JSON.stringify({ phone: PHONE, email: PHONE, password: PASSWORD })
+        body: JSON.stringify({ phone: PHONE, email: PHONE, password: PASSWORD, device_id: DEVICE_ID })
       });
       const d = await r.json();
       if (r.status === 200 && d.token) {
@@ -2845,6 +2933,7 @@ function registrationOk(reg) { return Boolean(reg && reg.status === "ok"); }
  * @param {object} info  {message, plan, limit, upgrade_to}
  */
 function enterLockedWait(token, info) {
+  stopMesh();
   const detail = normalizeLockedInfo(info || {});
   if (token) lockedWait.token = token;
   lockedWait.detail = detail;
@@ -2891,7 +2980,7 @@ async function refreshDeviceToken(onDenied) {
       signal: AbortSignal.timeout(6000),
       redirect: "error",
       headers: { "content-type": "application/json", ...(process.env.DSH_BRIDGE_SECRET ? { "x-dsh-bridge-secret": process.env.DSH_BRIDGE_SECRET } : {}) },
-      body: JSON.stringify({ phone: PHONE, email: PHONE, password: PASSWORD })
+      body: JSON.stringify({ phone: PHONE, email: PHONE, password: PASSWORD, device_id: DEVICE_ID })
     });
     if (r.status === 401 || r.status === 403) onDenied?.();
     const d = await r.json().catch(() => ({}));
@@ -2991,8 +3080,24 @@ export function __lockedWaitStateForTest() {
 }
 
 
+let mesh = null;
+function stopMesh() {
+  mesh?.stop();
+  mesh = null;
+}
+
 function connectTunnel(token) {
   const endpoint = tunnelEndpoint(TUNNEL_URL);
+  const scope = createFrameScope(false);
+  if (meshSupported({ apiBase:API_BASE, endpoint, encrypted:e2ee.enabled })) {
+    pushSession ??= deviceSession(token);
+    mesh ??= startMesh({
+      deviceId:DEVICE_ID, apiBase:API_BASE, caps:e2ee.caps(),
+      tokenProvider:() => pushSession.tokenProvider("mesh"),
+      createScope:createFrameScope, receive:createTunnelFrameDispatcher,
+      makeSender:options => makePrioritySender({ ...options, ...tunnelBulkOptionsFromEnv() }),
+    });
+  }
   // maxPayload 必须显式给:ws 客户端默认 100MiB,而 router→bridge 的单帧不分块,
   // 大文件上传的 base64 请求体可以顶到 89.5MB(见 TUNNEL_WS_MAX_PAYLOAD 注释)。
   const ws = new WebSocket(endpoint, TUNNEL_WS_OPTIONS);
@@ -3093,7 +3198,7 @@ function connectTunnel(token) {
       console.error(`[bridge] router 拒绝注册: ${frame.code} ${frame.message || ""}`);
       return;
     }
-    handleFrame(send, frame);
+    scope(send, frame).catch(() => console.log("[bridge] 隧道帧处理失败"));
   });
   ws.on("message", (raw) => {
     try {
@@ -3106,7 +3211,8 @@ function connectTunnel(token) {
     heartbeat = null;
     sender.close(); // 丢掉未发分片,别让重连后的新连接接到旧响应的剩余部分
     console.log(`[bridge] 隧道断开(code=${code}${reason ? ", " + reason : ""})`);
-    closeAllWsSessions();
+    scope.close();
+    if (code === 4003 || code === 4000) stopMesh();
     // 锁定等待中：**不排重连**（契约 §6.1 要求轮询期间不重连隧道）。解锁后由
     // resumeTunnelFromLock 统一重连一次，避免这里每 2s 再撞一次必然被拒的注册。
     if (lockedWait.active) {
@@ -3410,8 +3516,8 @@ export function createPushSession({ token, login, now = Date.now, fetchImpl = gl
     current = next;
     retryAt = 0;
   }
-  async function tokenProvider() {
-    if (denied || disabled || !login || !current || now() < retryAt) return usable();
+  async function tokenProvider(purpose) {
+    if (denied || (disabled && purpose !== "mesh") || !login || !current || now() < retryAt) return usable();
     const lifetimeMs = (current.exp - (current.iat || 0)) * 1000;
     const lead = Math.min(60000, Math.max(1000, lifetimeMs / 4));
     if (current.exp * 1000 - now() > lead) return token;
@@ -3446,6 +3552,13 @@ export function createPushSession({ token, login, now = Date.now, fetchImpl = gl
   };
 }
 
+function deviceSession(token) {
+  return createPushSession({
+    token,
+    login: !TOKEN && !process.env.DSH_BRIDGE_LOCAL_KEY && PHONE && PASSWORD ? refreshDeviceToken : null
+  });
+}
+
 function startPushReporter(token) {
   if (String(process.env.DSH_PUSH_REPORT || "") === "0") {
     console.log("[push] 上报已禁用(DSH_PUSH_REPORT=0)");
@@ -3453,10 +3566,7 @@ function startPushReporter(token) {
   }
   try {
     if (pushReporter) return;
-    pushSession = createPushSession({
-      token,
-      login: !TOKEN && !process.env.DSH_BRIDGE_LOCAL_KEY && PHONE && PASSWORD ? refreshDeviceToken : null
-    });
+    pushSession ??= deviceSession(token);
     pushReporter = createPushReporter({
       apiBase: API_BASE,
       deviceId: DEVICE_ID,
@@ -4038,6 +4148,7 @@ async function main() {
     // 未决审批一律拒绝（绝不留悬挂的 Promise）
     try { if (approvalCoordinator) approvalCoordinator.stop(); } catch { /* 已内部兜底 */ }
     pushProbeStopped = true;
+    stopMesh();
     pushSession?.setDisabled(true);
     clearTimeout(pushProbeTimer);
     try { if (pushReporter) await pushReporter.stop(); } catch { /* 已内部兜底 */ }

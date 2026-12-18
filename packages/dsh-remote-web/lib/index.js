@@ -2384,6 +2384,68 @@ function provisionFromBundledRuntime(relayDir) {
   }
 }
 
+// Market upgrades can replace the plugin while a complete but older bridge
+// keeps running. Stage the new bundle first, replace only shipped files and
+// leave the current process alone. The version marker is the last file moved.
+function refreshBundledRuntime(relayDir) {
+  if (skipsSystemOps() || UNINSTALLED_DIRS.has(relayDir) ||
+      compareVersions(PLUGIN_VERSION, runtimeVersionOf(relayDir)) !== 1 ||
+      existsSync(join(relayDir, UPDATE_MARKER)) || existsSync(join(relayDir, PROVISION_MARKER)) ||
+      !runtimeReady(relayDir) || !readBundledRuntime()) return;
+  const stage = join(relayDir, ".bundle-" + randomUUID());
+  const replaced = [];
+  let preserve = false;
+  try {
+    if (!provisionFromBundledRuntime(stage).ok || !existsSync(join(stage,"node_modules/ws/package.json")) ||
+        !existsSync(join(stage,"clients/dsh-remote/src/mesh.mjs"))) return;
+    const replace = rel => {
+      const src = join(stage,rel), dst = join(relayDir,rel);
+      const backup = join(stage,"previous",rel);
+      if (existsSync(dst)) {
+        if (readFileSync(src).equals(readFileSync(dst))) return;
+        mkdirSync(dirname(backup),{ recursive:true });
+        copyFileSync(dst,backup);
+      }
+      mkdirSync(dirname(dst),{ recursive:true });
+      renameSync(src,dst);
+      replaced.push({ dst,backup });
+    };
+    const bridge = join("clients","dsh-remote","dsh-bridge.mjs");
+    function copyTree(rel) {
+      for (const file of readdirSync(join(stage,rel),{withFileTypes:true})) {
+        const name = join(rel,file.name);
+        if (file.isDirectory()) copyTree(name);
+        else if (file.isFile() && name !== bridge) replace(name);
+      }
+    }
+    copyTree("node_modules");
+    copyTree("clients");
+    replace(bridge);
+    replace("dsh-setup.mjs");
+    replace(".dsh-setup-version");
+    appendLogLine(relayDir, AUTO_INSTALL_LOG, "[dsh-remote-web] 运行环境已更新，下次启动后台服务时生效");
+  } catch {
+    for (const { dst,backup } of replaced.reverse()) {
+      try {
+        if (existsSync(backup)) renameSync(backup,dst);
+        else rmSync(dst,{force:true});
+      } catch { preserve = true; }
+    }
+    appendLogLine(relayDir, AUTO_INSTALL_LOG, "[dsh-remote-web] 运行环境更新失败，请在空闲时使用一键修复");
+  } finally {
+    RUNTIME_MANIFEST_CACHE.delete(stage);
+    bundledCopyFails.delete(stage);
+    if (!preserve) try { rmSync(stage,{recursive:true,force:true}); } catch { /* next startup can retry */ }
+  }
+}
+
+function runtimeRestartPending(relayDir, state) {
+  try {
+    return state?.started_at > 0 && state.started_at < statSync(join(relayDir,".dsh-setup-version")).mtimeMs &&
+      pidAlive(state.pid) === true;
+  } catch { return false; }
+}
+
 function ensureRuntime(relayDir) {
   if (UNINSTALLED_DIRS.has(relayDir)) return false; // 已彻底卸载：不再自动安装运行环境
   if (runtimeReady(relayDir)) return true;
@@ -6211,6 +6273,7 @@ async function composeConnect(relayDir, opts = {}) {
     runtimeReady: runtime,
     runtimeMissing,
     runtimeVersion: runtimeVersionOf(relayDir),
+    runtimeRestartPending: runtimeRestartPending(relayDir, state),
     installing: inst.installing,
     installStale: inst.stale,
     bridgeRunning,
@@ -9834,6 +9897,7 @@ export function apply(ctx, config = {}) {
   // 【0.6.2】市场安装路径的「装到用户电脑上」第一步：插件加载即后台补装桌面运行环境
   // （bridge + 自启动），不再等用户先登录、也不再依赖 launchd 状态判断是否「已在运行」。
   // 已就绪时是零副作用 no-op；正在安装中/已卸载时 ensureRuntime 自身幂等挡下。
+  refreshBundledRuntime(relayDir);
   const provisioned = ensureRuntime(relayDir);
   if (!provisioned && !runtimeReady(relayDir)) {
     ctx.logger?.info?.(`dsh-remote-web: 桌面运行环境缺失，已在后台自动安装（relayDir=${relayDir}）`);

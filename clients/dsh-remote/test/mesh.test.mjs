@@ -1,0 +1,300 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash, createHmac, randomBytes, X509Certificate } from "node:crypto";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import { createServer } from "node:http";
+import { request } from "node:https";
+import { connect } from "node:tls";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { WebSocket, WebSocketServer } from "ws";
+import { meshSupported, startMesh } from "../src/mesh.mjs";
+import { allowedInner, lanAddress, sealedFrame, serveLan, validTicket } from "../src/mesh-lan.mjs";
+import {
+  E2eeService, E2eeSession, envelopeRequestHeaders, randomB64, newSessId, deriveShk,
+  decodeHttpResponsePlain,
+} from "../e2ee-client.mjs";
+
+const deviceId = "dev-test";
+const apiBase = "https://dsh.ruichengai.com:13443/relay-api";
+const endpoint = "wss://dsh.ruichengai.com:13443/_bridge";
+const edgeURL = "wss://www.ruichengai.com/_bridge";
+const loopback = { host:"127.0.0.1", mask:"255.0.0.0" };
+const ticket = (key, claims = {}) => {
+  const data = Buffer.from(JSON.stringify({
+    device_id:deviceId, exp:Math.floor(Date.now()/1000) + 120, jti:"f123456789", ...claims,
+  })).toString("base64url");
+  return data + "." + createHmac("sha256", key).update(data).digest("base64url");
+};
+async function waitFor(fn) {
+  for (let i=0; i<300; i++) {
+    if (fn()) return;
+    await delay(10);
+  }
+  assert.fail("condition not reached");
+}
+
+test("mesh respects configuration, private IPv4 selection and short-lived device tickets", () => {
+  const opts = { apiBase, endpoint, encrypted:true, env:{} };
+  assert.equal(meshSupported(opts), true);
+  for (const change of [
+    { apiBase:"https://other.example/relay-api" }, { endpoint:"wss://localhost/_bridge" },
+    { env:{ DSH_BRIDGE_LOCAL_KEY:"local" } }, { env:{ DSH_BRIDGE_MESH:"0" } }, { encrypted:false },
+  ]) assert.equal(meshSupported({ ...opts,...change }), false);
+  const nic = address => [{ address, netmask:"255.255.255.0" }];
+  const candidates = { docker0:nic("172.17.0.1"), utun1:nic("10.0.0.1"), en0:nic("8.8.8.8") };
+  assert.equal(lanAddress(candidates), null);
+  assert.equal(lanAddress({ ...candidates, en1:nic("192.168.1.2") }).host,"192.168.1.2");
+  const key = randomBytes(32);
+  const original = ticket(key);
+  assert.ok(validTicket(original, deviceId, key));
+  assert.ok(!validTicket(original, "other", key));
+  assert.ok(!validTicket(original + "x", deviceId, key));
+  assert.ok(!validTicket(ticket(key, { exp:1 }),deviceId,key));
+  assert.ok(!validTicket(ticket(key, { exp:Math.floor(Date.now()/1000)+3600 }),deviceId,key));
+  const rpc = "/api/workspaceFiles/search";
+  assert.ok(allowedInner(rpc, { method:"POST",path:rpc }));
+  const file = path => allowedInner("/api/file", { method:"GET",path });
+  assert.ok(file("/api/file?path=%2Ftmp%2Ffile&v=a%2B1"));
+  assert.ok(!file("/api/file?path=x&path=y"));
+  assert.ok(!file("/api/file?path=x&v="+"a".repeat(1025)));
+  const path = "/api/remote.mux?w=" + "a".repeat(16) + "&e2ee=" + "b".repeat(32);
+  assert.ok(sealedFrame({ type:"ws-open", path }));
+  for (const bad of [path.toUpperCase(),path.replace("&e2ee","&E2EE"),"/api/remote.mux","/_e2ee/pair-v1"])
+    assert.ok(!sealedFrame({ type:"ws-open", path:bad }));
+});
+
+async function bridgeForTest(t, upstream) {
+  const dir = mkdtempSync(join(tmpdir(),"dsh-test-mesh-"));
+  const saved = { ...process.env };
+  const env = {
+    DSH_HOME:dir, DSH_BRIDGE_CONFIG:join(dir,"bridge.json"),
+    DSH_BRIDGE_UPSTREAM:upstream || "http://127.0.0.1:1", DSH_BRIDGE_DEVICE_ID:deviceId,
+  };
+  Object.assign(process.env,env);
+  t.after(() => {
+    for (const key of Object.keys(env)) {
+      if (key in saved) process.env[key] = saved[key];
+      else delete process.env[key];
+    }
+    rmSync(dir,{ recursive:true,force:true });
+  });
+  const bridge = await import("../dsh-bridge.mjs?test=" + randomB64(12));
+  const service = bridge.__setE2eeForTest(new E2eeService({ enabled:true,mk:randomBytes(32),salt:randomB64(16) }));
+  return { bridge, service, dir };
+}
+
+test("LAN pinned HTTPS/WSS serves sealed frames only; same verified session can move to another tunnel", async t => {
+  const content = Buffer.from([255,127,0,45,24,57]);
+  const digest = createHash("sha256").update(content).digest("hex");
+  const block = { attachmentId:"sha256:"+digest, bytes:content.length };
+  const requested = [];
+  const upstream = createServer(async (req,res) => {
+    const parts = [];
+    for await (const part of req) parts.push(part);
+    const rpc = JSON.parse(Buffer.concat(parts));
+    requested.push({ url:req.url,rpc });
+    const records = rpc.payload.args.request.address.sessionId === "s1" ? [{
+      type:"event", event:{ seq:4, type:"user/message", data:{ content:[{ type:"file", attachment:block }] } },
+    }] : [];
+    res.end(JSON.stringify({ type:"server-response", rpcId:rpc.rpcId, result:{ ok:true,value:{ records } } }));
+  });
+  upstream.listen(0,loopback.host);
+  await once(upstream,"listening");
+  t.after(() => upstream.close());
+  const { bridge,service,dir } = await bridgeForTest(t,"http://127.0.0.1:" + upstream.address().port);
+  const objectDir = join(dir,"attachments","v1","file-objects",digest.slice(0,2));
+  mkdirSync(objectDir,{ recursive:true });
+  writeFileSync(join(objectDir,digest),content);
+  let allowed = true;
+  const lan = await serveLan({ ...loopback,deviceId,dispatch:bridge.createFrameScope(),allowed:() => allowed });
+  t.after(lan.close);
+  const { host,port,secret,cert_sha256 } = lan.details;
+  // Inspect the public cert without sending any request or credentials, then
+  // verify its pin and trust only that cert for every authenticated connection.
+  const probe = connect({ host,port,rejectUnauthorized:false });
+  await once(probe,"secureConnect");
+  const cert = new X509Certificate(probe.getPeerCertificate().raw);
+  probe.end();
+  assert.equal(createHash("sha256").update(cert.raw).digest("hex"),cert_sha256);
+  assert.equal(cert.checkIP(host),host);
+  const ca = cert.toString();
+  const proof = { "x-dsh-lan":ticket(Buffer.from(secret,"base64url")) };
+  const send = (path,headers,body) => new Promise((resolve,reject) => {
+    const req = request({ host,port,ca,path,headers,method:body ? "POST":"GET" },async res => {
+      const parts = [];
+      for await (const part of res) parts.push(part);
+      resolve({ status:res.statusCode, body:Buffer.concat(parts).toString(), headers:res.headers });
+    });
+    req.on("error",reject);
+    req.end(body);
+  });
+  const prefix = "/remote/" + deviceId;
+  assert.equal((await send("/_lan/ping",proof)).status,200);
+  assert.equal((await send("/_lan/ping",{})).status,403);
+  assert.equal((await send("/_lan/ping",{ ...proof,authorization:"Bearer test" })).status,403);
+  assert.equal((await send("/_lan/ping",{ ...proof,origin:"https://example.com" })).status,403);
+  assert.equal((await send(prefix + "/api/session/list",proof,"{}")).status,404);
+  assert.equal((await send(prefix + "/_e2ee/pair-v1",proof,"{}")).status,404);
+  const ctrl = new WebSocket(`wss://${host}:${port}${prefix}/_e2ee/ctrl`,{ ca, headers:proof });
+  t.after(() => ctrl.terminate());
+  await once(ctrl,"open");
+  async function exchange(frame) {
+    ctrl.send(JSON.stringify(frame));
+    const [data] = await once(ctrl,"message");
+    return JSON.parse(data);
+  }
+  const a = randomB64(32), sessId = newSessId();
+  const ack = await exchange({ type:"e2ee-hello",role:"phone",v:2,s:sessId,a,salt:service.salt });
+  assert.equal(ack.type,"e2ee-hello-ack");
+  const client = new E2eeSession({ sessId,...deriveShk(service.mk,a,ack.b) });
+  const sealed = client.seal({ kind:"ctrl",dir:"p2b",counter:0,data:JSON.stringify({ p:"dsh-e2ee-probe-v1" }) });
+  const reply = await exchange(sealed);
+  assert.equal(reply.k,"ctrl");
+  assert.ok(service.sessionOf(sessId).verified);
+  const path = "/api/dsh-remote/file-attachment";
+  function wrap(sessionId,inner=path) {
+    return client.seal({ kind:"http",dir:"p2b",counter:0,
+      data:JSON.stringify({ m:"POST",p:inner,h:{ "x-dsh-e2ee-want":"bin" },
+        b:Buffer.from(JSON.stringify({ ...block,sessionId,seq:4 })).toString("base64") }) });
+  }
+  const headers = envelopeRequestHeaders(sessId);
+  const open = (req,body) => decodeHttpResponsePlain(client.open({
+    kind:"http-resp",dir:"b2p",counter:0,env:JSON.parse(body),reqNonceB64:req.n,
+  }).data);
+  const good = wrap("s1");
+  const success = await send(prefix+path,{ ...proof,...headers },JSON.stringify(good));
+  assert.equal(success.status,200);
+  assert.deepEqual(open(good,success.body).bodyBuffer,content);
+  assert.equal(requested[0].url,"/api/session/page");
+  assert.equal(requested[0].rpc.payload.args.request.throughSeq,4);
+  const wrong = wrap("s1","/api/session/prompt");
+  assert.equal((await send(prefix+path,{ ...proof,...headers },JSON.stringify(wrong))).status,502);
+  assert.equal(requested.length,1);
+  allowed = false;
+  assert.equal((await send("/_lan/ping",proof)).status,403);
+  lan.close();
+
+  const viaNAS = bridge.createFrameScope(false);
+  const viaCloud = bridge.createFrameScope();
+  t.after(viaNAS.close);
+  t.after(viaCloud.close);
+  const replies = [];
+  const receive = frame => { replies.push(frame); return true; };
+  const same = { id:17,type:"ws-open",path:"/_e2ee/ctrl" };
+  await viaNAS(receive,same);
+  await viaCloud(receive,same);
+  viaNAS.close();
+  await viaCloud(receive,{ id:17,type:"ws-msg",data:"not-json" });
+  assert.equal(replies.at(-1).type,"ws-msg");
+  assert.equal(replies.at(-1).id,17);
+  const denied = wrap("not-this-session");
+  const frame = env => ({ type:"http",id:18,path,method:"POST",headers,bodyBase64:true,
+    body:Buffer.from(JSON.stringify(env)).toString("base64") });
+  await viaCloud(receive,frame(denied));
+  assert.equal(open(denied,replies.at(-1).body).status,404);
+  await viaCloud(receive,frame(good));
+  assert.equal(replies.at(-1).headers["x-dsh-e2ee-error"],"replay");
+  await viaCloud(receive,{ type:"http",id:19,path:"/_e2ee/pair-v1",method:"POST" });
+  assert.equal(replies.at(-1).status,403);
+  assert.equal(requested.length,2);
+});
+
+test("edge registration, grant refresh, revocation and lease expiry never involve the primary tunnel", async t => {
+  const { bridge } = await bridgeForTest(t);
+  const wss = new WebSocketServer({ host:loopback.host,port:0 });
+  await once(wss,"listening");
+  const registrations = [], calls = [], messages = [], dials = [];
+  let edge;
+  wss.on("connection", (ws,req) => {
+    edge = ws;
+    ws.on("error",() => {});
+    ws.on("message", raw => {
+      const msg = JSON.parse(raw);
+      if (msg.type === "tunnel-register") {
+        registrations.push({ msg, headers:req.headers });
+        ws.send(JSON.stringify({ type:"tunnel-register-ok" }));
+        ws.send(JSON.stringify({ type:"http",method:"POST",id:"4",path:"/_e2ee/pair-v1" }));
+        ws.send(JSON.stringify({ type:"ws-open",id:"5",path:"/_e2ee/ctrl" }));
+      } else messages.push(msg);
+    });
+  });
+  const deviceToken = "device.token.only";
+  let tick = 0, lanEnabled = false, mode = "ok";
+  const closed = [];
+  const mesh = startMesh({
+    deviceId,apiBase, caps:["e2ee-v2"], tokenProvider:() => deviceToken,
+    makeSender:bridge.makePrioritySender,createScope:bridge.createFrameScope,
+    receive:bridge.createTunnelFrameDispatcher,
+    heartbeatMs:30, leaseMs:230, changedMs:5, lanEnabled:true, address:() => loopback,
+    listen:async options => {
+      const details = { host:options.host,port:7230,secret:"sample" };
+      return { details,mask:options.mask,started:Date.now(),close() {
+        closed.push(details);
+        options.dispatch.close();
+      }};
+    },
+    fetchImpl:async (url,init) => {
+      const payload = JSON.parse(init.body);
+      calls.push({ url,init,payload });
+      if (mode === "offline") throw new Error("offline");
+      if (mode === "logout") return { status:401,ok:false };
+      const grant = {
+        url:mode === "other" ? "wss://example.org/_bridge" : edgeURL,
+        token:mode === "reuse" ? deviceToken : "cloud.grant." + ++tick,
+        expires_at:Date.now()+5000,
+      };
+      return { ok:true,json:async () => ({ ok:true,lan_enabled:lanEnabled,cloud:grant }) };
+    },
+    dial:(url,options) => {
+      dials.push({ url,options });
+      return new WebSocket("ws://127.0.0.1:" + wss.address().port,options);
+    },
+  });
+  t.after(() => {
+    mesh.stop();
+    for (const client of wss.clients) client.terminate();
+    wss.close();
+  });
+  await waitFor(() => calls.some(c => c.payload.cloud_online) && messages.length >= 2);
+  assert.equal(calls[0].url,apiBase+"/api/mesh/publish");
+  assert.equal(calls[0].init.redirect,"error");
+  assert.equal(calls[0].init.headers.authorization,"Bearer "+deviceToken);
+  assert.deepEqual(calls[0].payload,{ device_id:deviceId,lan:null,cloud_online:false });
+  assert.equal(dials[0].url,edgeURL);
+  assert.equal(dials[0].options.followRedirects,false);
+  assert.equal(registrations.length,1);
+  assert.equal(registrations[0].msg.token,"cloud.grant.1");
+  assert.equal(registrations[0].msg.deviceId,deviceId);
+  assert.equal(JSON.stringify({ registrations,messages,dials }).includes(deviceToken),false);
+  assert.ok(messages.some(m => m.id === "4" && m.status === 403));
+  assert.ok(messages.some(m => m.id === "5" && m.ok));
+  lanEnabled = true;
+  await waitFor(() => calls.some(c => c.payload.lan?.port === 7230));
+  assert.equal(registrations.length,1,"new registration tokens must not interrupt a healthy tunnel");
+  lanEnabled = false;
+  await waitFor(() => closed.length === 1);
+  assert.equal(edge.readyState,WebSocket.OPEN);
+  mode = "other";
+  await waitFor(() => edge.readyState === WebSocket.CLOSED);
+  mode = "reuse";
+  await delay(70);
+  assert.equal(dials.length,1,"arbitrary hosts and device bearer reuse must be rejected");
+  lanEnabled = true;
+  mode = "ok";
+  await waitFor(() => registrations.length === 2);
+  mode = "offline";
+  await delay(70);
+  assert.equal(edge.readyState,WebSocket.OPEN);
+  await waitFor(() => closed.length === 2 && edge.readyState === WebSocket.CLOSED);
+  mode = "ok";
+  await waitFor(() => registrations.length === 3);
+  mode = "logout";
+  await waitFor(() => closed.length === 3 && edge.readyState === WebSocket.CLOSED);
+  mesh.stop();
+  const count = calls.length;
+  await delay(70);
+  assert.equal(calls.length,count);
+});
