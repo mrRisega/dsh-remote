@@ -106,7 +106,7 @@ function identity(host) {
   };
 }
 
-export async function serveLan({ host, mask, deviceId, dispatch, allowed, now = Date.now }) {
+export async function serveLan({ host, mask, deviceId, dispatch, allowed, onActive, now = Date.now }) {
   if ((!privateIP(host) && host !== "127.0.0.1") || !isIPv4(mask)) throw new Error("not a LAN interface");
   const { cert, key, digest } = identity(host);
   const secret = randomBytes(32);
@@ -119,6 +119,20 @@ export async function serveLan({ host, mask, deviceId, dispatch, allowed, now = 
   });
   let seq = 0, port, closed = false;
   const nextId = () => ++seq;
+  let lastActive = null;
+  const confirmed = new Set();
+  function activeMs() {
+    if (closed || !allowed() || lastActive === null) return null;
+    for (const ws of confirmed) if (ws.readyState === WebSocket.OPEN) return 0;
+    return Math.max(0, now() - lastActive);
+  }
+  function markActive(ws) {
+    if (closed || !allowed() || (ws && ws.readyState !== WebSocket.OPEN)) return;
+    const age = activeMs();
+    lastActive = now();
+    if (ws) confirmed.add(ws);
+    if (age === null || age >= 45000) onActive?.();
+  }
   server.maxConnections = 32;
   server.setTimeout(90000);
   server.on("connection", socket => {
@@ -156,13 +170,16 @@ export async function serveLan({ host, mask, deviceId, dispatch, allowed, now = 
       res.once("close", () => {
         if (!res.writableEnded) dispatch(() => false, { type:"http-abort", id });
       });
-      await dispatch(reply => {
+      const send = (reply, meta) => {
         if (res.destroyed || res.writableEnded || !allowed()) return false;
         const data = Buffer.from(reply.body || "", reply.bodyBase64 ? "base64" : "utf8");
         res.writeHead(reply.status, { ...reply.headers, "content-length":data.length, "cache-control":"no-store" });
+        if (meta?.lanSuccess) res.once("finish", () => markActive());
         res.end(data);
         return true;
-      }, frame);
+      };
+      send.lan = true;
+      await dispatch(send, frame);
       if (!res.writableEnded) respond(res,502);
     } catch { if (!res.destroyed) respond(res,502); }
   });
@@ -176,19 +193,28 @@ export async function serveLan({ host, mask, deviceId, dispatch, allowed, now = 
       const id = nextId();
       const expiry = setTimeout(() => ws.close(1008, "renew"), 300000);
       expiry.unref();
-      const send = reply => {
+      let generation = 0;
+      const send = (reply, meta) => {
         if (ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 16*1024*1024 || !allowed()) {
           ws.terminate();
           return false;
         }
         if (reply.type === "ws-open" && !reply.ok) ws.close(1008,"rejected");
-        if (reply.type === "ws-msg") ws.send(reply.binary ? Buffer.from(reply.data, "base64") : reply.data);
+        if (reply.type === "ws-msg") {
+          const current = generation;
+          ws.send(reply.binary ? Buffer.from(reply.data, "base64") : reply.data, error => {
+            if (!error && meta?.lanSuccess && current === generation) markActive(ws);
+          });
+        }
         if (reply.type === "ws-close") ws.close(1000);
         return true;
       };
+      send.lan = path.startsWith("/api/remote.mux?");
+      send.unconfirm = () => { generation++; confirmed.delete(ws); };
       const deliver = frame => Promise.resolve(dispatch(send,{...frame,id})).catch(() => ws.terminate());
       ws.on("error", () => ws.terminate());
       ws.on("close", () => {
+        confirmed.delete(ws);
         clearTimeout(expiry);
         deliver({ type:"ws-close",code:1000 });
       });
@@ -207,6 +233,7 @@ export async function serveLan({ host, mask, deviceId, dispatch, allowed, now = 
   function close() {
     if (closed) return;
     closed = true;
+    confirmed.clear();
     secret.fill(0);
     server.close();
     for (const ws of wss.clients) ws.terminate();
@@ -216,5 +243,5 @@ export async function serveLan({ host, mask, deviceId, dispatch, allowed, now = 
   }
   server.on("error",close);
   return { details: { host, port, cert_sha256:digest, secret:secret.toString("base64url") },
-    mask, started:now(), get closed() { return closed; }, close };
+    mask, activeMs, started:now(), get closed() { return closed; }, close };
 }

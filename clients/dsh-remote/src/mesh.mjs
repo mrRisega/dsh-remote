@@ -117,7 +117,8 @@ export function startMesh({
       const res = await fetchImpl(apiBase + "/api/mesh/publish", {
         method:"POST", redirect:"error", signal:AbortSignal.timeout(8000),
         headers:{ "content-type":"application/json", authorization:"Bearer " + token },
-        body:JSON.stringify({ device_id:deviceId, lan:lan?.details ?? null, cloud_online:online() }),
+        body:JSON.stringify({ device_id:deviceId, lan:lan?.details ?? null, cloud_online:online(),
+          lan_active_ms:active() ? lan?.activeMs?.() ?? null : null }),
       });
       if (!res.ok) {
         if (res.status >= 400 && res.status < 500 && res.status !== 429) revoke();
@@ -149,6 +150,7 @@ export function startMesh({
       if (info.lan_enabled === true && candidate && !lan) {
         const endpoint = await listen({
           ...candidate, deviceId, dispatch:createScope(), allowed:active, now,
+          onActive:() => schedule(changedMs),
         });
         if (!active()) return endpoint.close();
         lan = endpoint;

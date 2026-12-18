@@ -95,6 +95,9 @@ test("LAN pinned HTTPS/WSS serves sealed frames only; same verified session can 
     const parts = [];
     for await (const part of req) parts.push(part);
     const rpc = JSON.parse(Buffer.concat(parts));
+    if (req.url === "/api/session/list") {
+      return res.end(JSON.stringify({ type:"server-response", result:{ ok:false,error:{ code:"denied" } } }));
+    }
     requested.push({ url:req.url,rpc });
     const records = rpc.payload.args.request.address.sessionId === "s1" ? [{
       type:"event", event:{ seq:4, type:"user/message", data:{ content:[{ type:"file", attachment:block }] } },
@@ -108,9 +111,23 @@ test("LAN pinned HTTPS/WSS serves sealed frames only; same verified session can 
   const objectDir = join(dir,"attachments","v1","file-objects",digest.slice(0,2));
   mkdirSync(objectDir,{ recursive:true });
   writeFileSync(join(objectDir,digest),content);
-  let allowed = true;
-  const lan = await serveLan({ ...loopback,deviceId,dispatch:bridge.createFrameScope(),allowed:() => allowed });
-  t.after(lan.close);
+  const reported = [];
+  let allowed = true, lan, clock = Date.now();
+  const mesh = startMesh({
+    deviceId,apiBase,tokenProvider:() => "device.token",now:() => clock,
+    createScope:bridge.createFrameScope, address:() => loopback, changedMs:5, lanEnabled:true,
+    listen:async opts => {
+      lan = await serveLan({ ...opts,allowed:() => allowed && opts.allowed() });
+      return lan;
+    },
+    fetchImpl:async (url,init) => {
+      reported.push(JSON.parse(init.body).lan_active_ms);
+      return { ok:true,json:async () => ({ ok:true,lan_enabled:allowed,cloud:null }) };
+    },
+  });
+  t.after(mesh.stop);
+  await waitFor(() => reported.length >= 2);
+  assert.deepEqual(reported,[null,null]);
   const { host,port,secret,cert_sha256 } = lan.details;
   // Inspect the public cert without sending any request or credentials, then
   // verify its pin and trust only that cert for every authenticated connection.
@@ -164,16 +181,59 @@ test("LAN pinned HTTPS/WSS serves sealed frames only; same verified session can 
   const open = (req,body) => decodeHttpResponsePlain(client.open({
     kind:"http-resp",dir:"b2p",counter:0,env:JSON.parse(body),reqNonceB64:req.n,
   }).data);
+  const rpc = "/api/session/list";
+  const deniedRpc = await send(prefix+rpc,{ ...proof,...headers },JSON.stringify(wrap("s1",rpc)));
+  assert.equal(deniedRpc.status,200,"DSH reports authorization errors inside a successful envelope");
+  assert.equal(lan.activeMs(),null,"ping, handshake, key probe and failed RPC do not qualify");
   const good = wrap("s1");
   const success = await send(prefix+path,{ ...proof,...headers },JSON.stringify(good));
   assert.equal(success.status,200);
   assert.deepEqual(open(good,success.body).bodyBuffer,content);
   assert.equal(requested[0].url,"/api/session/page");
   assert.equal(requested[0].rpc.payload.args.request.throughSeq,4);
+  await waitFor(() => reported.includes(0));
+  clock += 1200;
+  assert.equal((await send(prefix+path,{ ...proof,...headers },JSON.stringify(good))).status,502);
+  assert.equal(lan.activeMs(),1200,"replaying a sealed request must not renew activity");
   const wrong = wrap("s1","/api/session/prompt");
   assert.equal((await send(prefix+path,{ ...proof,...headers },JSON.stringify(wrong))).status,502);
   assert.equal(requested.length,1);
+  const upstreamWs = new WebSocketServer({ server:upstream });
+  t.after(() => upstreamWs.close());
+  upstreamWs.on("connection",ws => ws.on("message", raw => {
+    const { streamId,endpoint } = JSON.parse(raw);
+    ws.send(JSON.stringify({ type:endpoint === "denied" ? "error" : "item",streamId,value:{ type:"ready" } }));
+  }));
+  const label = "/api/remote.mux?w=1234567890abcdef";
+  const connectMux = async () => {
+    const mux = new WebSocket(`wss://${host}:${port}${prefix}${label}&e2ee=${sessId}`,{ ca,headers:proof });
+    t.after(() => mux.terminate());
+    await once(mux,"open");
+    return mux;
+  };
+  const subscribe = (counter,endpoint) => JSON.stringify(client.seal({
+    kind:"w",dir:"p2b",counter,wsLabel:label,
+    data:JSON.stringify({ type:"open",endpoint,streamId:"s1",payload:{args:{}} }),
+  }));
+  const mux = await connectMux();
+  mux.send(subscribe(0,"denied"));
+  await once(mux,"message");
+  assert.equal(lan.activeMs(),1200,"a mux error or socket upgrade is not a successful subscription");
+  const valid = subscribe(1,"$events");
+  mux.send(valid);
+  await once(mux,"message");
+  clock += 10000;
+  assert.equal(lan.activeMs(),0,"a confirmed live mux stream remains active");
+  mux.close();
+  await once(mux,"close");
+  await waitFor(() => lan.activeMs() === 10000);
+  const duplicate = await connectMux();
+  duplicate.send(valid);
+  await once(duplicate,"close");
+  assert.equal(lan.activeMs(),10000,"cross-socket replay does not reactivate the subscription");
+  assert.deepEqual(reported,[null,null,0],"first business event publishes early, later bursts are coalesced");
   allowed = false;
+  assert.equal(lan.activeMs(),null);
   assert.equal((await send("/_lan/ping",proof)).status,403);
   lan.close();
 
@@ -262,7 +322,7 @@ test("edge registration, grant refresh, revocation and lease expiry never involv
   assert.equal(calls[0].url,apiBase+"/api/mesh/publish");
   assert.equal(calls[0].init.redirect,"error");
   assert.equal(calls[0].init.headers.authorization,"Bearer "+deviceToken);
-  assert.deepEqual(calls[0].payload,{ device_id:deviceId,lan:null,cloud_online:false });
+  assert.deepEqual(calls[0].payload,{ device_id:deviceId,lan:null,cloud_online:false,lan_active_ms:null });
   assert.equal(dials[0].url,edgeURL);
   assert.equal(dials[0].options.followRedirects,false);
   assert.equal(registrations.length,1);

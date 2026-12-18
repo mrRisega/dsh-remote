@@ -105,6 +105,7 @@ import { maybeInjectE2eeShim } from "./e2ee-shim.mjs";
 import {
   E2eeError,
   E2eeService,
+  HttpNonceGuard,
   ENVELOPE_CONTENT_TYPE,
   decodeHttpRequestPlain,
   encodeHttpResponsePlain,
@@ -1100,7 +1101,7 @@ export function createFrameScope(sealed = true) {
       return;
     }
     const reply = (r, meta) => !closed && send({ ...r, id:wireId }, meta);
-    Object.assign(reply, { stats:send.stats, drop:send.drop, sealed });
+    Object.assign(reply, { stats:send.stats, drop:send.drop, sealed, lan:send.lan, unconfirm:send.unconfirm });
     const routed = { ...frame, id };
     if (sealed && frame.type === "ws-open") routed.headers = {};
     if (sealed && frame.type === "http") {
@@ -1773,6 +1774,9 @@ async function doHttp(method, path, reqHeaders, body, isB64, opts = {}) {
     }
     timings.injectMs = Date.now() - tMark;
   }
+  // DSH can return an RPC error (including permission denied) with HTTP 200.
+  // Inspect the local plaintext before gzip; no payload goes into telemetry.
+  if (opts?.checkRpc) opts.checkRpc(buf);
   tMark = Date.now();
   const compressed = await maybeCompressResponse({
     buf,
@@ -1953,7 +1957,7 @@ export async function handleHttpFrame(dchOrSend, frame) {
       //   （哪怕客户端给了个我们看不懂的值，也不能原样漏给 dsh web）。
       const wantBinPlain = wantsBinaryResponsePlain(req.headers);
       const upstreamHeaders = stripPlainWantHeader(req.headers);
-      let reply;
+      let reply, rpcOk = true;
       if (req.method === "POST" && req.path === "/api/dsh-remote/file-attachment") {
         reply = await attachmentResponse(req.bodyB64, httpAc.signal);
       } else if (req.method === "POST" && req.path === "/api/dsh-remote/approval-context") {
@@ -1965,14 +1969,18 @@ export async function handleHttpFrame(dchOrSend, frame) {
         reply = { status: context ? 200 : 404, headers: { "content-type": "application/json" },
           body: Buffer.from(JSON.stringify(context || {})).toString("base64") };
       } else {
-        reply = await doHttp(req.method, req.path, upstreamHeaders, req.bodyB64, true, { signal: httpAc.signal });
+        const checkRpc = send.lan && req.method === "POST" ? buf => {
+          try { rpcOk = JSON.parse(buf)?.result?.ok === true; } catch { rpcOk = false; }
+        } : null;
+        reply = await doHttp(req.method, req.path, upstreamHeaders, req.bodyB64, true, { signal: httpAc.signal, checkRpc });
       }
       const bodyBuffer = Buffer.from(reply.body, "base64");
       const plain = encodeHttpResponsePlain({ status: reply.status, headers: reply.headers, bodyBuffer, binary: wantBinPlain });
       // 响应压缩已发生在 doHttp(明文侧,gzip 在加密前 §4.7);信封用 http-resp kind
       const respEnv = session.seal({ kind: "http-resp", dir: "b2p", counter: env?.c ?? 0, data: plain, reqNonceB64: String(env?.n || "") });
       // ★ 0.6.15：**不再**把整个信封 JSON 再 base64 一次（第三层）。理由见 e2eeHttpResponseFrame。
-      send(e2eeHttpResponseFrame(id, env.s, respEnv));
+      const lanSuccess = send.lan && rpcOk && reply.status >= 200 && reply.status < 300;
+      send(e2eeHttpResponseFrame(id, env.s, respEnv), lanSuccess ? { lanSuccess } : undefined);
       console.log(`[bridge] e2ee http ${req.method} ${req.path.split("?")[0]} → ${reply.status} (${Date.now() - t0}ms, 信封 ${(reply.body.length * 3 / 4 / 1024).toFixed(0)}KB)`);
       return;
     } catch (e) {
@@ -2161,6 +2169,9 @@ export async function handleLegacyFrame(dchOrSend, frame) {
 //  - e2ee 数据流额外带 e2ee:{ s(E2eeSession), wsLabel, p2bLast, b2pLast };
 //  - 控制通道(/_e2ee/ctrl)不连上游,单列 ctrlConns。
 const wsSessions = new Map();
+// Reopening a captured mux must not reset its receive counter or signal
+// another activation. Use the same bounded replay window as encrypted HTTP.
+const lanLabels = new HttpNonceGuard();
 
 /** E2EE 错误码 → 手机可读文案(明文 e2ee-error;绝不静默)。 */
 function e2eeCodeOf(err) {
@@ -2406,7 +2417,19 @@ export async function handleWsOpen(dchOrSend, frame) {
           t: isBinary ? 1 : 0,
           wsLabel: e2.wsLabel
         });
-        send({ id, type: "ws-msg", data: JSON.stringify(env), binary: false });
+        let lanSuccess = false;
+        if (send.lan && e2.streamId && !isBinary) {
+          let event;
+          try { event = JSON.parse(plain); } catch { /* unknown mux frame */ }
+          if (event?.streamId === e2.streamId) {
+            if (event.type === "item") lanSuccess = true;
+            if (event.type === "end" || event.type === "error") {
+              e2.streamId = null;
+              send.unconfirm?.();
+            }
+          }
+        }
+        send({ id, type: "ws-msg", data: JSON.stringify(env), binary: false }, lanSuccess ? { lanSuccess } : undefined);
       } catch (e) {
         console.error(`[bridge] e2ee ws 上游→手机 封包失败(id=${id}): ${e.message}`);
       }
@@ -2458,12 +2481,25 @@ export function handleWsMessage(_dchOrSend, frame) {
       if (!env || env.v !== 2 || env.k !== "w") throw new E2eeError("bad_envelope", "e2ee ws 消息不是 w 信封");
       if (!Number.isInteger(env.c) || env.c <= e2.p2bLast) throw new E2eeError("replay", `e2ee ws 计数重放/乱序 ${env.c}`);
       const opened = e2.s.open({ kind: "w", dir: "p2b", env, counter: env.c, wsLabel: e2.wsLabel });
+      if (send.lan) {
+        if (e2.p2bLast === -1 && !lanLabels.check(e2.s.sessId, e2.wsLabel)) {
+          throw new E2eeError("replay", "LAN stream reused");
+        }
+        let cmd;
+        try { cmd = JSON.parse(opened.data); } catch { /* opaque payload */ }
+        if (cmd?.type === "open" && typeof cmd.streamId === "string") e2.streamId = cmd.streamId;
+        if (cmd?.type === "cancel" && cmd.streamId === e2.streamId) {
+          e2.streamId = null;
+          send.unconfirm?.();
+        }
+      }
       e2.p2bLast = env.c;
       // 上游可能还在建立(ws-open 快速应答)：forwardToUpstream 会排队、open 后补发
       forwardToUpstream(send, id, session, opened.t === 1 ? opened.data : opened.data.toString("utf8"), opened.t === 1);
     } catch (e) {
       console.error(`[bridge] e2ee ws 解封失败(id=${id}): ${e.message || e}(不回退明文,1008 关闭)`);
       const ws = session.ws;
+      if (send.lan) session.cancelled = true; // authentication failure, not an upstream outage
       try { ws?.close?.(1008, "⚠ e2ee 消息无法解密"); } catch { /* 忽略 */ }
       wsSessions.delete(id);
       try { send({ id, type: "ws-close", code: 1008, reason: "⚠ e2ee 消息无法解密" }); } catch { /* 忽略 */ }
