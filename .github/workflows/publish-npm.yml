@@ -1,0 +1,189 @@
+name: Publish npm packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry-run builds and checks both packages. Only publish writes to npm."
+        type: choice
+        options: [dry-run, verify-oidc, publish]
+        default: dry-run
+        required: true
+      version:
+        description: "Exact version on main (required to publish). Use x.y.z, x.y.z-beta.N or x.y.z-alpha.N."
+        type: string
+        required: false
+
+permissions: {}
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
+
+env:
+  NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+
+jobs:
+  build:
+    if: github.repository == 'mrRisega/dsh-remote' && github.ref == 'refs/heads/main' && inputs.mode != 'verify-oidc'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check package names, version and channel
+        id: check
+        env:
+          REQUESTED: ${{ inputs.version }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          node <<'NODE'
+          const root = require('./package.json')
+          const web = require('./packages/dsh-remote-web/package.json')
+          const { REQUESTED, MODE } = process.env
+          const match = /^\d+\.\d+\.\d+(?:-(alpha|beta)\.\d+)?$/.exec(root.version)
+          if (root.name !== '@mrrisega/dsh-remote' || web.name !== 'dsh-remote-web' ||
+              !match || root.version !== web.version ||
+              ((MODE === 'publish' || REQUESTED) && root.version !== REQUESTED)) {
+            throw Error('Check both package names and the exact version on main')
+          }
+          const tag = match[1] || 'latest'
+          console.log(root.version, tag)
+          require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, 'tag=' + tag + '\n')
+          NODE
+      - name: Install locked runtime dependencies and test
+        env:
+          DSH_RELAY_PLATFORM: darwin
+        run: |
+          # The dsh host is a peer, not part of the bundled runtime.
+          npm ci --legacy-peer-deps --ignore-scripts --replace-registry-host=always --no-audit --no-fund
+          npm run check
+          npm test
+      - name: Pack plugin first so the CLI includes the same runtime
+        env:
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          mkdir -p out
+          npm pack --workspace=dsh-remote-web --pack-destination out --silent
+          npm pack --pack-destination out --silent
+          tar -tzf out/dsh-remote-web-*.tgz > "$RUNNER_TEMP/web.list"
+          tar -tzf out/mrrisega-dsh-remote-*.tgz > "$RUNNER_TEMP/cli.list"
+          for f in dsh-setup.mjs clients/dsh-remote/dsh-bridge.mjs node_modules/ws/package.json; do
+            grep -Fx "package/runtime/$f" "$RUNNER_TEMP/web.list"
+            grep -Fx "package/packages/dsh-remote-web/runtime/$f" "$RUNNER_TEMP/cli.list"
+          done
+          for file in ./out/*.tgz; do
+            npm publish "$file" --offline --dry-run --ignore-scripts --access public --tag "$TAG" --loglevel=warn
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        if: inputs.mode == 'publish'
+        with:
+          name: npm-tarballs-${{ github.run_attempt }}
+          path: out/*.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  # No checkout, package scripts, secret storage or registry writes in this check.
+  verify:
+    if: github.repository == 'mrRisega/dsh-remote' && github.ref == 'refs/heads/main' && (inputs.mode == 'verify-oidc' || inputs.mode == 'publish')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: npm-publish
+    permissions:
+      id-token: write
+    steps:
+      - name: Verify the npm trust relationship for each package
+        run: |
+          node --input-type=module <<'NODE'
+          const url = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL)
+          url.searchParams.set('audience', 'npm:registry.npmjs.org')
+          for (const pkg of ['dsh-remote-web', '@mrrisega%2fdsh-remote']) {
+            const github = await fetch(url, {
+              redirect: 'error',
+              headers: { Authorization: 'Bearer ' + process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN }
+            })
+            if (!github.ok) throw Error('GitHub OIDC HTTP ' + github.status)
+            const { value } = await github.json()
+            if (!value) throw Error('No GitHub identity token')
+            const npm = await fetch('https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/' + pkg, {
+              method: 'POST', redirect: 'error', headers: { Authorization: 'Bearer ' + value }
+            })
+            const ok = npm.ok && Boolean((await npm.json()).token)
+            console.log(decodeURIComponent(pkg), 'npm OIDC HTTP', npm.status, ok ? 'OK' : 'FAILED')
+            if (!ok) process.exitCode = 1
+          }
+          NODE
+
+  publish:
+    if: inputs.mode == 'publish' && github.ref == 'refs/heads/main' && github.repository == 'mrRisega/dsh-remote'
+    needs: [build, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm-publish
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: out
+      - name: Publish exact tarballs and verify integrity
+        env:
+          VERSION: ${{ inputs.version }}
+          TAG: ${{ needs.build.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          unset GH_TOKEN
+          packages=(dsh-remote-web @mrrisega/dsh-remote)
+          declare -a files hashes already
+          for i in "${!packages[@]}"; do
+            pkg=${packages[$i]}
+            name=${pkg#@}
+            file="./out/${name//\//-}-$VERSION.tgz"
+            tar -xzOf "$file" package/package.json | jq -e --arg pkg "$pkg" --arg ver "$VERSION" \
+              '.name == $pkg and .version == $ver and .repository.url == "git+https://github.com/mrRisega/dsh-remote.git"
+              and (.publishConfig.registry // "https://registry.npmjs.org/") == "https://registry.npmjs.org/"'
+            files[$i]=$file
+            hashes[$i]="sha512-$(openssl dgst -sha512 -binary "$file" | openssl base64 -A)"
+            # Only resume a partial release if the existing version, tag and bytes match.
+            metadata=$(npm view "$pkg" dist-tags versions --json --prefer-online)
+            if jq -e --arg v "$VERSION" '.versions | index($v) != null' <<< "$metadata" >/dev/null; then
+              jq -e --arg t "$TAG" --arg v "$VERSION" '."dist-tags"[$t] == $v' <<< "$metadata"
+              test "$(npm view "$pkg@$VERSION" dist.integrity --prefer-online)" = "${hashes[$i]}"
+              already[$i]=yes
+            fi
+          done
+          for i in "${!packages[@]}"; do
+            pkg=${packages[$i]}
+            if [[ -z "${already[$i]:-}" ]]; then
+              npm publish "${files[$i]}" --ignore-scripts --access public --tag "$TAG" --provenance --registry=https://registry.npmjs.org/
+            fi
+            for attempt in {1..8}; do
+              actual=$(npm view "$pkg@$TAG" version dist.integrity --json --prefer-online || true)
+              if [[ -n "$actual" ]] && jq -e --arg ver "$VERSION" --arg sha "${hashes[$i]}" \
+                '.version == $ver and ."dist.integrity" == $sha' <<< "$actual" >/dev/null; then
+                echo "Verified $pkg@$VERSION ($TAG)"
+                break
+              fi
+              if [[ "$attempt" == 8 ]]; then echo "::error::Registry mismatch for $pkg"; exit 1; fi
+              sleep 5
+            done
+          done
