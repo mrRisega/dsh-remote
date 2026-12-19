@@ -5,26 +5,15 @@
 ## Dist-tag 约定
 | tag | 含义 | 谁拉 |
 |---|---|---|
-| `latest` | 稳定版（当前 0.5.0） | 普通用户（npx 默认 / 插件「一键更新」/ 市场安装） |
+| `latest` | 稳定版 | 普通用户（npx 默认 / 插件「一键更新」/ 市场安装） |
 | `beta` | 预发测试版（`0.6.0-beta.N`、`0.7.0-beta.N`…） | 作者 / 内测用户 |
 | `alpha` | 内部开发版（`0.6.0-alpha.N`） | 仅作者 |
 
 规则：日常迭代一律发 **alpha/beta**；验证稳定后**提升一个版本并发布到 `latest`**（如 `0.6.0-beta.3` 稳定 → 发 `0.6.0` 到 latest）。
 
-## 发预发版
-```bash
-# 示例：切到 0.6.0-beta.0
-npm version 0.6.0-beta.0 --no-git-tag-version
-npm publish --registry=https://registry.npmjs.org --tag beta
-# alpha 同理: --tag alpha（版本号 0.6.0-alpha.0）
-```
+## 可信发布
 
-## 转稳定
-```bash
-npm version 0.6.0 --no-git-tag-version
-npm publish --registry=https://registry.npmjs.org            # 默认 tag = latest
-# 若已发过 beta 且未发布正式: npm dist-tag add @mrrisega/dsh-remote@0.6.0 latest
-```
+按[发版规范 §2](../docs/release-and-market.md)通过 `publish-npm.yml` 发布插件和 CLI。工作流根据两个包一致的版本号选取通道。转稳定时先去掉预发后缀，使用正式版本号发布，保留原预发标签。日常推送 Gitee，按需同步 GitHub。
 
 ## 客户端如何拉
 - 普通用户：`npx @mrrisega/dsh-remote`（默认 latest）；插件面板「检查更新/一键更新」比较并安装 `latest`。

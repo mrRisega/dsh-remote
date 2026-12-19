@@ -5,33 +5,39 @@
 
 ## 1. 版本号三处同步
 
-一次版本升级必须同时改**四处**，缺一即为不一致：
+一次升级同步以下三个文件。插件面板的 `PLUGIN_VERSION` 从插件包读取。
 
 | 位置 | 说明 |
 |---|---|
 | `package.json` → `version` | 根 CLI 包（`@mrrisega/dsh-remote`），一个命令安装器 |
 | `packages/dsh-remote-web/package.json` → `version` | dsh web 插件包（市场条目指向它） |
-| `packages/dsh-remote-web/lib/index.js` → `PLUGIN_VERSION` | 面板内「版本与更新」用它做自检/更新比较 |
-| `package-lock.json` → `version` 与 `packages[""].version` | 锁文件记录根包版本；漏改会与 `package.json` 脱节 |
+| `package-lock.json` | 同步顶层、根包及 `packages/dsh-remote-web` 的版本 |
 
 > 锁文件那一处最容易漏（0.6.6 发版时就漏了，锁文件停在 `0.6.6-beta.1`，直到 2026-09-17 才发现）。
 > 一条命令即可对齐：`npm install --package-lock-only`。
 
 旧名别名包 `dsh-remote-ui` **已退役**（仓库内已删除、npm 已 deprecate，见 §4）。
 
-## 2. 发版步骤（顺序不能颠倒）
+## 2. 两个包通过 GitHub Actions 可信发布
+
+日常提交仍推 Gitee。准备发布时同步版本、写 CHANGELOG，运行 `npm run check && npm test` 并提交。按授权将待发提交同步到 GitHub。先确认 GitHub 的 `main` 正是待发提交，避免发布旧代码。普通推送、PR 和打标签都不会自动发布 npm。
+
+两个包在 npm 的 Settings → Trusted publishing 中分别绑定 GitHub Actions。仓库为 `mrRisega/dsh-remote`，工作流文件名为 `publish-npm.yml`，环境为 `npm-publish`，允许直接执行 `npm publish`。环境只允许 `main` 分支部署。无需保存 npm 写入令牌。新绑定须在 [48 小时内首次成功发布](https://docs.npmjs.com/trusted-publishers/#trusted-publisher-configuration-expiry)，演练不代替首次发布。
 
 ```bash
-# 1) 改三处版本号 + 写 CHANGELOG（面向用户视角）
-# 2) 先提交、再发布 —— 发布代码绝不能只留在工作区（0.6.0 曾因此没有版本库记录）
-npm test && npm run check
-git add -A && git commit -m "release(x.y.z): …" && git push origin main
-# 3) 发布 npm（两个包都要发；本机 .npmrc 默认源是 npmmirror，必须显式官方源）
-(cd packages/dsh-remote-web && npm publish --registry=https://registry.npmjs.org)
-npm publish --registry=https://registry.npmjs.org
-# 4) 出自定义市场预构建包（关键！见 §3）
-bash scripts/release-tarballs.sh        # 或 npm run release:tarballs
+# 可按需单独演练打包或检查两个包的 OIDC 授权。两条都不会上传版本。
+gh workflow run publish-npm.yml -R mrRisega/dsh-remote --ref main -f mode=dry-run
+gh workflow run publish-npm.yml -R mrRisega/dsh-remote --ref main -f mode=verify-oidc
 ```
+
+确认发版后执行以下命令。工作流先测试并检查两份产物，再依次发布插件和 CLI。版本后缀 `-alpha.N`、`-beta.N` 分别进入 alpha、beta，无后缀的版本进入 latest。
+
+```bash
+gh workflow run publish-npm.yml -R mrRisega/dsh-remote --ref main \
+  -f mode=publish -f version="$(node -p 'require("./package.json").version')"
+```
+
+在 [Actions](https://github.com/mrRisega/dsh-remote/actions/workflows/publish-npm.yml) 确认两包的版本、标签和 SHA-512 均已校验成功。若只发出一个包，排除问题后重跑失败作业。相同版本、标签和内容的包会跳过，冲突会阻止上传。正式版随后按 §3 运行 `npm run release:tarballs` 发布市场资产。
 
 ## 3. 插件市场预构建包（tarball）铁律
 
@@ -161,9 +167,9 @@ stars/条目/下载量全部停更（先看他们的 build 工作流，再怀疑
 
 ### 转正怎么做（"推成 latest" 的标准动作）
 
-1. **用同一份代码**把五处版本号改成正式号（§1）——去掉 `-beta.x`，**内容一字不改**；
+1. **用同一份代码**按 §1 同步正式版本号，去掉 `-beta.x`，**内容一字不改**；
 2. `CHANGELOG.md` 里该条已经是正式版号（预览版的条目按 §8 并进来，不单列）；
-3. `npm publish` 两个包（默认就是 `--tag latest`，不要加 `--tag beta`）；
+3. 按 §2 触发工作流，用正式版本号发布两个包到 `latest`；
 4. `npm dist-tag` 确认：`latest` = 正式号，`beta` 仍停在最后一个预览版；
 5. 面向用户的公告按 `../dsh-remote-marketing/0.6.9-用户升级日志.md` 的格式写。
 
