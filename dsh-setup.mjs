@@ -33,7 +33,9 @@ import { discoverUpstream, resolveUpstreamHint, FALLBACK_UPSTREAM } from "./clie
 import { normalizeRefCode, applyRefCodeToConfig } from "./clients/dsh-remote/src/channel-ref.mjs";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url)); // 本包目录（仓库或 node_modules）
-const IS_NPM_INSTALL = THIS_DIR.includes(`${path.sep}node_modules${path.sep}`);
+// 离线更新器在临时目录解包，退出后会删除整个目录，必须和 npx 一样固化完整运行时与版本。
+const IS_NPM_INSTALL = THIS_DIR.includes(`${path.sep}node_modules${path.sep}`) ||
+  /^dsh-remote-offline-[\w-]+$/.test(path.basename(THIS_DIR));
 // 配置目录：**两种形态统一放 ~/.dsh-remote**（npx/npm 安装时 node_modules 内不可写，故放用户目录；
 // 仓库开发时也放同一处）。为什么不按形态分叉：插件半的默认配置目录本来就是 ~/.dsh-remote
 // （见 packages/dsh-remote-web/lib/index.js 的 DEFAULT_RELAY_DIR），而激活块会把这里写进 relayDir。
@@ -442,13 +444,27 @@ const SERVICE_PATH = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/
  * install_source：本文件即「一键安装器」→ 默认 npx（用户自己跑 `npx @mrrisega/dsh-remote` 的那条路径）。
  * 插件市场那条路径由插件半自愈补装：插件 spawn 本安装器时显式传入
  * DSH_BRIDGE_INSTALL_SOURCE=plugin_market，这里原样透传（外部注入 > 硬编码默认）。
- * install_version：优先取外部注入（插件/在线更新器），否则取本包 package.json 版本。
+ * install_version：在线更新由旧插件启动，注入的版本可能过时。优先取当前包或固化副本的版本。
  * harness_version：**只能由外部注入** —— 宿主（DeepSeek Harness）版本要从宿主进程的 argv /
  *   安装目录推出来，而安装器是独立进程，推不出来。插件会在宿主进程内问出来再传进来；
  *   用户直接跑 `npx @mrrisega/dsh-remote` 时没有这个值 → 留空（= 未上报，绝不猜一个错的）。
  */
 const INSTALL_SOURCE = String(process.env.DSH_BRIDGE_INSTALL_SOURCE || "").trim() || "npx";
-const INSTALL_VERSION = String(process.env.DSH_BRIDGE_INSTALL_VERSION || "").trim() || pkgVersion();
+function resolveInstallVersion() {
+  // npx/离线安装包有自己的 package.json。固化到配置目录的副本只带版本标记，
+  // 即便系统自启项仍带上次安装的环境变量，重启后也要报当前运行时的版本。
+  const valid = value => /^[0-9A-Za-z][0-9A-Za-z._+-]{0,31}$/.test(value) ? value : "";
+  if (path.resolve(THIS_DIR) !== path.resolve(CONFIG_DIR)) {
+    const installed = valid(String(pkgVersion()).trim());
+    if (installed) return installed;
+  }
+  try {
+    const marker = valid(fs.readFileSync(path.join(THIS_DIR, ".dsh-setup-version"), "utf8").trim());
+    if (marker) return marker;
+  } catch { /* 旧运行时可能没有标记，沿用插件注入的版本。 */ }
+  return valid(String(process.env.DSH_BRIDGE_INSTALL_VERSION || "").trim());
+}
+const INSTALL_VERSION = resolveInstallVersion();
 const HARNESS_VERSION = String(process.env.DSH_BRIDGE_HARNESS_VERSION || "").trim();
 
 /**

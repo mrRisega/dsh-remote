@@ -24,6 +24,37 @@ import { fileURLToPath } from "node:url";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SETUP = path.join(HERE, "..", "..", "..", "dsh-setup.mjs");
 
+test("在线更新上报新安装包的版本，固化运行时重启优先使用同目录版本标记", t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-version-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const runtime = path.join(tmp, "runtime");
+  fs.mkdirSync(runtime);
+  // 单独执行真实的版本决策代码，避免为测试改写自启动项或启动桌面端。
+  const src = fs.readFileSync(SETUP, "utf8").replace(/\r\n/g, "\n");
+  const pkg = src.match(/function pkgVersion\(\) \{[\s\S]*?\n\}/)[0];
+  const version = src.slice(src.indexOf("function resolveInstallVersion()"), src.indexOf("const HARNESS_VERSION ="));
+  const resolve = new Function("THIS_DIR", "CONFIG_DIR", "fs", "path", "process",
+    `${pkg}\n${version}\nreturn INSTALL_VERSION;`);
+  const read = (dir, injected = "0.9.9") => resolve(dir, runtime, fs, path,
+    { env: { DSH_BRIDGE_INSTALL_VERSION: injected } });
+  const isPackaged = new Function("THIS_DIR", "path",
+    src.slice(src.indexOf("const IS_NPM_INSTALL ="), src.indexOf("const CONFIG_DIR =")) + "\nreturn IS_NPM_INSTALL;");
+  assert.ok(isPackaged(path.join(tmp, "dsh-remote-offline-abc123"), path));
+  assert.ok(isPackaged(path.join(tmp, "node_modules", "@mrrisega", "dsh-remote"), path));
+  assert.equal(isPackaged(runtime, path), false);
+  const marker = path.join(runtime, ".dsh-setup-version");
+  fs.writeFileSync(path.join(tmp, "package.json"), JSON.stringify({ version: "0.10.0" }));
+  fs.writeFileSync(marker, "0.9.8");
+  assert.equal(read(tmp), "0.10.0", "旧面板启动新安装器，忽略旧环境变量及旧配置目录版本");
+  fs.writeFileSync(marker, "0.10.0\n");
+  assert.equal(read(runtime), "0.10.0", "旧 plist/systemd 注入不能把运行时版本退回去");
+  fs.writeFileSync(marker, "damaged\nline");
+  assert.equal(read(runtime), "0.9.9");
+  fs.unlinkSync(marker);
+  assert.equal(read(runtime, "0.10.0-beta.1"), "0.10.0-beta.1");
+  assert.equal(read(runtime, ""), "");
+});
+
 /** 在隔离 HOME 下运行安装器，返回 { code, stdout, stderr, touched }。 */
 function runInstaller(args) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-cli-"));
