@@ -28,10 +28,12 @@ be tolerated.
 
 ## Local Development
 
+See the [Gitee development guide](docs/development.md) for the repository layout, safe local tests and handoff checklist.
+
 ```bash
-npm install
+npm ci --legacy-peer-deps --ignore-scripts --replace-registry-host=always --no-audit --no-fund
 npm test          # router contract tests + plugin tests + bridge tests
-npm run check     # syntax checks + legacy-alias drift check
+npm run check     # syntax and installation script checks
 ```
 
 ## Releases & Plugin Marketplaces
@@ -39,8 +41,8 @@ npm run check     # syntax checks + legacy-alias drift check
 The full rules live in **[docs/release-and-market.md](docs/release-and-market.md)**. The
 non-negotiables, because each of them has already broken something in production:
 
-1. **Bump three versions together** — root `package.json`, `packages/dsh-remote-web/package.json`,
-   and `PLUGIN_VERSION` in `packages/dsh-remote-web/lib/index.js`.
+1. **Keep versions aligned** across the root `package.json`, `packages/dsh-remote-web/package.json`,
+   and `package-lock.json`. The plugin reads its version from its package manifest.
 2. **Commit before you publish** — release code must never live only in a working tree.
 3. **Publish both npm packages**, always with `--registry=https://registry.npmjs.org`
    (the machine default is a mirror).
@@ -88,5 +90,4 @@ non-negotiables, because each of them has already broken something in production
 
 The multi-user account system, admin console and SaaS operations live in the
 closed-source `dsh-remote-enterprise` repository. It is not part of this project.
-The open source router interoperates with it via shared JWT secrets; self-hosted
-deployments do not need it at all.
+Self-hosted deployments use their own local credentials. See [self-hosting](docs/self-hosting.md).

@@ -1,5 +1,7 @@
 # dsh-remote — 手机远程控制 DeepSeek Harness（全功能 · App 级体验）
 
+参与开发请从 [Gitee 主线](https://gitee.com/missby/dsh-relay) 和 [团队开发与 AI 接力指南](docs/development.md) 开始。下文面向安装和使用插件的用户。
+
 <p align="left">
   <a href="https://github.com/mrRisega/dsh-remote/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/mrRisega/dsh-remote?style=flat-square&label=Stars"></a>
   <img alt="npm downloads" src="https://img.shields.io/npm/dt/@mrrisega/dsh-remote?style=flat-square&label=npm%20downloads">

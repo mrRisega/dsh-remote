@@ -9,7 +9,7 @@
   ],
   "scripts": {
     "start": "node src/index.mjs",
-    "check": "node --check src/index.mjs && node --check src/jwt.mjs && node --check src/quotas.mjs"
+    "check": "node --check src/index.mjs && node --check src/jwt.mjs && node --check src/logger.mjs"
   },
   "engines": {
     "node": ">=22.13.0"

@@ -3,7 +3,11 @@
 > 本仓库是**开源版**：DSH 客户端插件（`packages/dsh-remote-web`）、桌面端桥（`clients/dsh-remote`）、
 > 中继路由（`packages/relay-router`）。闭源服务端不在此仓库。
 >
-> 远端：`origin` 是公开主页（**按需推送**），日常推送用 `gitee`。
+> 开发交接先读 [团队开发与 AI 接力](docs/development.md)。团队主线在 Gitee 的 `missby/dsh-relay`。
+> 先查 `git remote -v` 和 `git status -sb`，旧克隆的 `origin` 可能指向 GitHub。
+> 多人任务从 `gitee/main` 建 `codex/<issue>-<slug>`，同一目录先协调写入人，显式推 `git push -u gitee HEAD` 后提 PR。
+> 接手已有 PR 时从其最新提交继续，保留其他人的改动。禁止把私有资料、真实配置或日志贴进公开仓。
+> 未获明确授权不推 GitHub、不发 npm、不写入真实宿主。测试、mock 和演示仅监听 `127.0.0.1`。
 
 ---
 
@@ -42,9 +46,8 @@ npx @mrrisega/dsh-remote@beta plugin --profile desktop
 1. 版本号改**三处**：`package.json`、`packages/dsh-remote-web/package.json`、`package-lock.json`
    （插件版本由 package.json 派生，单一来源）。
 2. 写 `CHANGELOG.md`：**面向用户**，只说"你会看到什么变化"，不列 commit、不写排查过程。
-3. `npm run check && npm test` 全绿（当前基线：router 48 / plugin 429+ / bridge 450+）。
-4. 提交 → `npm run sync:local`（本机生效）→ 发 npm（两个包都要，显式官方源 + `--tag beta`）→ 推送。
-5. GitHub 远端按需推送，默认不推。
+3. 运行 `npm run check && npm test`，记录各套件结果和跳过项。提交后先推 Gitee，核对合并后的 SHA。
+4. 只有发布负责人按授权执行[双包发布流程](docs/release-and-market.md)，核对目标提交、渠道和两份产物。日常 PR 不触发发布。
 
 ---
 
