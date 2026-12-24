@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { WebSocket, WebSocketServer } from "ws";
 import { meshSupported, startMesh } from "../src/mesh.mjs";
-import { allowedInner, lanAddress, sealedFrame, serveLan, validTicket } from "../src/mesh-lan.mjs";
+import { allowedInner, allowedLanPeer, lanAddresses, lanAddress, sealedFrame, serveLan, validTicket } from "../src/mesh-lan.mjs";
 import {
   E2eeService, E2eeSession, envelopeRequestHeaders, randomB64, newSessId, deriveShk,
   decodeHttpResponsePlain,
@@ -357,4 +357,62 @@ test("edge registration, grant refresh, revocation and lease expiry never involv
   const count = calls.length;
   await delay(70);
   assert.equal(calls.length,count);
+});
+
+test("routed LAN includes real bridges, deduplicates, bounds NICs and rejects non-private peers", () => {
+  const nic = address => [{address,netmask:"255.255.255.0"}];
+  const all = lanAddresses({
+    bridge0:nic("192.168.3.1"), "br-lan":nic("192.168.4.1"), "br-123456789abc":nic("172.18.0.1"),
+    eth0:nic("192.168.1.8"), wlan0:nic("10.0.0.2"), en2:nic("10.0.0.2"),
+    utun0:nic("10.3.0.1"), docker0:nic("172.17.0.1"), "WireGuard Tunnel":nic("10.2.0.1"),
+    vmnet8:nic("172.22.1.1"), br0:nic("10.9.8.7"), vEthernet:nic("10.11.2.3"),
+  });
+  assert.deepEqual(all.map(x => x.host),["192.168.1.8","10.0.0.2","192.168.3.1","192.168.4.1"]);
+  assert.equal(lanAddress({br0:nic("10.1.2.3")}).host,"10.1.2.3");
+  const aliases = lanAddresses({
+    eth0:["10.0.0.2","10.0.0.3","10.0.0.4","10.0.0.5"].flatMap(nic),bridge0:nic("192.168.1.1")
+  });
+  assert.equal(aliases[1].host,"192.168.1.1");
+  const check = (source,routed) => allowedLanPeer(source,all[0].host,all[0].mask,routed);
+  for (const ip of ["10.2.3.4","172.16.15.1","192.168.4.8"]) {
+    assert.ok(check(ip,true));
+    assert.ok(!check(ip,false));
+  }
+  assert.ok(check("192.168.1.21",false));
+  for (const ip of ["192.168.1.8","127.0.0.1","8.8.8.8","169.254.0.1","100.64.1.1","::1","::ffff:10.0.0.2",undefined])
+    assert.equal(check(ip,true),false);
+  assert.equal(allowedLanPeer("10.1.2.3","127.0.0.1","255.0.0.0"),false);
+});
+
+test("independent listeners survive one bind failure, address changes and revoke together", async t => {
+  const calls = [], closed = [], failed = [];
+  let enabled = true;
+  const nic = host => ({ host, mask:"255.255.255.0" });
+  let choices = ["10.0.0.6","10.0.1.6","192.168.1.25"].map(nic);
+  const mesh = startMesh({
+    deviceId,apiBase,tokenProvider:() => "device.token",heartbeatMs:30,changedMs:4,lanEnabled:true,
+    address:() => choices, createScope:() => ({close:() => failed.push(true)}),
+    listen:async ({host,mask}) => {
+      if (host === "10.0.0.6") throw Error("adapter removed");
+      return {details:{host},mask,started:Date.now(),close:() => closed.push(host),
+        activeMs:() => host === "192.168.1.25" ? 50 : 200};
+    },
+    fetchImpl:async (_,init) => {
+      calls.push(JSON.parse(init.body));
+      return {ok:true,json:async () => ({ok:true,lan_enabled:enabled})};
+    },
+  });
+  t.after(mesh.stop);
+  await waitFor(() => calls.some(c => c.lan_alternates));
+  const multi = calls.find(c => c.lan_alternates);
+  assert.equal(multi.lan.host,"10.0.1.6");
+  assert.deepEqual(multi.lan_alternates,[{host:"192.168.1.25"}]);
+  assert.equal(multi.lan_active_ms,50);
+  assert.ok(failed.length);
+  choices = [choices[2]];
+  await waitFor(() => calls.some(c => c.lan?.host === "192.168.1.25" && !c.lan_alternates));
+  assert.deepEqual(closed,["10.0.1.6"]);
+  enabled = false;
+  await waitFor(() => closed.length === 2);
+  assert.deepEqual(closed,["10.0.1.6","192.168.1.25"]);
 });

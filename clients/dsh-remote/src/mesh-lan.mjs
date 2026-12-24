@@ -43,21 +43,37 @@ export function privateIP(host) {
   return isIPv4(host) && /^(?:192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|10\.)/.test(host);
 }
 
-export function lanAddress(interfaces = networkInterfaces()) {
+// Prefer physical interfaces for legacy phones. A LAN bridge may be the
+// only interface with an IP. Keep container bridges and tunnels out.
+export function lanAddresses(interfaces = networkInterfaces()) {
   const choices = [];
   for (const [name, rows] of Object.entries(interfaces)) {
-    if (/^(?:utun|tun|tap|wg|docker|br-|veth|bridge|vmnet|tailscale|zerotier|ppp|virtualbox|vethernet|vpn)/i.test(name)) continue;
+    if (/^(?:utun|tun|tap|wg|docker|br-[0-9a-f]{12,}$|veth|vmnet|tailscale|zerotier|ppp|virtualbox|vpn|virbr|vboxnet|podman|cni|flannel|awdl|llw|anpi|hamachi|zt[a-z0-9]{6,}$)/i.test(name) ||
+        /wireguard|openvpn|tailscale|zerotier|virtualbox|vmware|\bvpn\b/i.test(name)) continue;
+    let alias = false;
     for (const row of rows || []) {
-      if (row.internal || !privateIP(row.address) || !isIPv4(row.netmask)) continue;
-      choices.push({ host: row.address, mask: row.netmask, rank: /^(?:en|wl|eth|wifi|wi-fi|以太网)/i.test(name) ? 1 : 0 });
+      if (row.internal || !privateIP(row.address) || !isIPv4(row.netmask) || row.netmask === "0.0.0.0") continue;
+      const rank = /^(?:en|wl|eth|wifi|wi-fi|以太网)/i.test(name) ? 2 :
+        /^(?:br(?:idge)?(?:[-0-9]|$)|网络桥|network bridge)/i.test(name) ? 1 : 0;
+      choices.push({ host:row.address, mask:row.netmask, rank, alias });
+      alias = true;
     }
   }
-  return choices.sort((a,b) => b.rank - a.rank)[0] || null;
+  return choices.sort((a,b) => Number(a.alias) - Number(b.alias) || b.rank - a.rank)
+    .filter((item,i,all) => all.findIndex(other => other.host === item.host) === i).slice(0,4)
+    .map(({host,mask,rank}) => ({host,mask,rank}));
 }
 
-function sameNetwork(ip, host, mask) {
+export function lanAddress(interfaces) {
+  return lanAddresses(interfaces)[0] || null;
+}
+
+// Only expand the source network filter. Host, device ticket, TLS pin and
+// sealed application frames remain mandatory, including on WebSocket upgrade.
+export function allowedLanPeer(ip, host, mask, routed = true) {
   if (host === "127.0.0.1") return ip === host;
-  if (!privateIP(ip) || !isIPv4(mask) || mask === "0.0.0.0") return false;
+  if (!privateIP(host) || !privateIP(ip) || ip === host || !isIPv4(mask) || mask === "0.0.0.0") return false;
+  if (routed) return true;
   const bytes = host.split(".");
   const netmask = mask.split(".");
   return ip.split(".").every((x, i) => ((Number(x) ^ Number(bytes[i])) & Number(netmask[i])) === 0);
@@ -106,7 +122,7 @@ function identity(host) {
   };
 }
 
-export async function serveLan({ host, mask, deviceId, dispatch, allowed, onActive, now = Date.now }) {
+export async function serveLan({ host, mask, deviceId, dispatch, allowed, onActive, now = Date.now, routed = process.env.DSH_BRIDGE_LAN_ROUTED !== "0" }) {
   if ((!privateIP(host) && host !== "127.0.0.1") || !isIPv4(mask)) throw new Error("not a LAN interface");
   const { cert, key, digest } = identity(host);
   const secret = randomBytes(32);
@@ -136,7 +152,7 @@ export async function serveLan({ host, mask, deviceId, dispatch, allowed, onActi
   server.maxConnections = 32;
   server.setTimeout(90000);
   server.on("connection", socket => {
-    if (!sameNetwork(socket.remoteAddress, host, mask)) return socket.destroy();
+    if (!allowedLanPeer(socket.remoteAddress, host, mask, routed)) return socket.destroy();
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
   });
@@ -145,7 +161,7 @@ export async function serveLan({ host, mask, deviceId, dispatch, allowed, onActi
     const h = req.headers;
     return !closed && allowed() && h.host === host + ":" + port &&
       !["cookie","origin","authorization","sec-fetch-site","x-forwarded-for","forwarded"].some(k => k in h) &&
-      sameNetwork(req.socket.remoteAddress,host,mask) && validTicket(h["x-dsh-lan"],deviceId,secret,now());
+      allowedLanPeer(req.socket.remoteAddress,host,mask,routed) && validTicket(h["x-dsh-lan"],deviceId,secret,now());
   }
   function respond(res, code) {
     if (!res.writableEnded) res.writeHead(code, { "cache-control": "no-store", "connection":"close" }).end();
