@@ -195,6 +195,12 @@ before(async () => {
 
   routerBase = `http://127.0.0.1:${routerPort}`;
   apiBase = `http://127.0.0.1:${apiPort}/relay-api`;
+  // 配对公钥先于隧道注册落盘。首个领取请求必须等待路由真正可用。
+  await waitFor("三台 bridge 注册进 /_devices", async () => {
+    const devs = await devicesOf();
+    const ids = devs.map((d) => d.id);
+    return ids.includes(DEV_ON) && ids.includes(DEV_OFF) && ids.includes(DEV_401);
+  });
 });
 
 after(() => {
@@ -276,12 +282,6 @@ function unlock(ctrlWsUrl, { mk, params }) {
 // ---------- 测试 ----------
 
 test("开关与回退:enabled bridge 上报 caps + 状态文件;off/401 明文回退原样", async () => {
-  // 等待三台 bridge 注册 + A 的 e2ee 状态落盘
-  await waitFor("三台 bridge 注册进 /_devices", async () => {
-    const devs = await devicesOf();
-    const ids = devs.map((d) => d.id);
-    return ids.includes(DEV_ON) && ids.includes(DEV_OFF) && ids.includes(DEV_401);
-  });
   await waitFor("A .e2ee-state.json 已写", () => readState("a")?.enabled === true);
   await waitFor("B .e2ee-state.json 已写", () => readState("b") !== null);
   await waitFor("C .e2ee-state.json 已写", () => readState("c") !== null);
